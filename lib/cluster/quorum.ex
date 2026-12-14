@@ -5,7 +5,11 @@ defmodule SuperCache.Cluster.Quorum do
   `await/4` starts one task per `{node, task_fun}` entry under a dedicated
   `Task.Supervisor`, then uses selective receive to count results as they
   arrive.  It returns as soon as `required` entries report the same value,
-  or when the deadline expires.
+  or when the deadline expires. The entry for the calling node itself runs
+  inline instead of in a task (its function must be self-bounded, as all
+  in-tree callers are: ETS reads or timeout-bound `:erpc` calls), which
+  saves a task spawn and mailbox round-trip on every quorum operation;
+  an inline failure is reported exactly like a crashed task.
 
   ## Semantics
 
@@ -75,9 +79,8 @@ defmodule SuperCache.Cluster.Quorum do
           {:error, :quorum_not_reached, %{}}
 
         true ->
-          pending = start_tasks(entries, pool)
           deadline = System.monotonic_time(:millisecond) + timeout_ms
-          await_loop(pending, required, deadline, %{}, %{}, %{})
+          await_seeded(entries, pool, required, deadline)
       end
     end
   end
@@ -127,6 +130,46 @@ defmodule SuperCache.Cluster.Quorum do
 
   defp valid_entry?({node, fun}), do: is_atom(node) and is_function(fun, 0)
   defp valid_entry?(_entry), do: false
+
+  defp await_seeded(entries, pool, required, deadline) do
+    {local_entries, remote_entries} = split_local(entries)
+    {counts, voters, results} = seed_local(local_entries)
+
+    case quorum_value(counts, required) do
+      {:ok, value} ->
+        {:ok, value, Enum.reverse(Map.get(voters, value, []))}
+
+      :none ->
+        pending = start_tasks(remote_entries, pool)
+        await_loop(pending, required, deadline, counts, voters, results)
+    end
+  end
+
+  ## ── Local entry seeding ──────────────────────────────────────────────────────
+
+  defp split_local(entries) do
+    Enum.split_with(entries, fn {entry_node, _fun} -> entry_node == node() end)
+  end
+
+  defp seed_local([]), do: {%{}, %{}, %{}}
+
+  defp seed_local([{local_node, fun}]) do
+    case run_inline(fun) do
+      {:ok, value} ->
+        {%{value => 1}, %{value => [local_node]}, %{local_node => {:ok, value}}}
+
+      {:error, reason} ->
+        {%{}, %{}, %{local_node => {:error, reason}}}
+    end
+  end
+
+  defp run_inline(fun) do
+    {:ok, fun.()}
+  rescue
+    exception -> {:error, exception}
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
 
   ## ── Task lifecycle ───────────────────────────────────────────────────────────
 

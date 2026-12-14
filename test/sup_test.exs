@@ -20,6 +20,11 @@ defmodule SuperCache.SupTest do
     def init(arg), do: {:ok, arg}
   end
 
+  test "terminate/2 logs and returns :ok" do
+    assert :ok = SuperCache.Sup.terminate(:shutdown, nil)
+    assert :ok = SuperCache.Sup.terminate(:normal, %{})
+  end
+
   test "start_worker/1 starts a child and returns its pid" do
     assert {:ok, pid} = SuperCache.Sup.start_worker({Sleeper, []})
     assert Process.alive?(pid)
@@ -30,7 +35,7 @@ defmodule SuperCache.SupTest do
   test "start_workers/1 starts all children preserving result order" do
     results = SuperCache.Sup.start_workers([{Sleeper, []}, {Sleeper, []}])
 
-    assert length(results) == 2
+    assert Enum.count_until(results, 3) == 2
     assert Enum.all?(results, &match?({:ok, _}, &1))
 
     Enum.each(results, fn {:ok, pid} ->

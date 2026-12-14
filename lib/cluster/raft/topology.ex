@@ -83,6 +83,11 @@ defmodule SuperCache.Cluster.Raft.Topology do
   @doc "Return the last evaluated topology, or nil when raft mode is inactive."
   @spec status() :: map | nil
   def status do
-    :persistent_term.get(@pt_key, nil)
+    # Mode-aware read: a status stored by an earlier raft-mode run must not
+    # surface (e.g. degrade local health) after the node switches to a
+    # non-Raft mode without an intervening membership refresh.
+    if Manager.replication_mode() == :raft do
+      :persistent_term.get(@pt_key, nil)
+    end
   end
 end

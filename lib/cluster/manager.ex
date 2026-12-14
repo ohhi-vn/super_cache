@@ -410,8 +410,6 @@ defmodule SuperCache.Cluster.Manager do
     end)
   end
 
-  defp handle_donor(_idx, me, me), do: :ok
-
   defp handle_donor(idx, donor, me) do
     Logger.info(
       "super_cache, cluster_manager, pulling partition #{idx} from " <>

@@ -31,6 +31,16 @@ defmodule SuperCache.Cluster.Raft.AppliedTest do
     assert Applied.get(102) == 0
   end
 
+  test "reset_all tolerates a stopped cache" do
+    on_exit(fn ->
+      unless SuperCache.started?(), do: SuperCache.start!()
+    end)
+
+    SuperCache.stop()
+
+    assert :ok = Applied.reset_all()
+  end
+
   test "replaying a lower or equal index does not re-apply an increment" do
     counter = :ets.new(:raft_apply_counter, [:set, :private])
     :ets.insert(counter, {:increments, 0})

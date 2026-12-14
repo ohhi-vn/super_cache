@@ -155,6 +155,27 @@ defmodule SuperCache.Cluster.RpcTest do
                Rpc.normalize({:error, :wal_backpressure}, @context)
     end
 
+    test "unwraps staged raft_ex errors to the bare cause" do
+      assert %Error{reason: :backpressure} =
+               Rpc.normalize({:error, {:command_append, :backpressure}}, @context)
+
+      assert %Error{reason: :timeout} =
+               Rpc.normalize({:error, {:rpc, {:transport_call, :timeout}}}, @context)
+
+      assert %Error{reason: :wal_down} =
+               Rpc.normalize({:error, {:wal_append, :wal_down}}, @context)
+    end
+
+    test "unwraps a staged cause that is itself a non-stage tuple" do
+      assert %Error{reason: {:not_appended, :denied}} =
+               Rpc.normalize({:error, {:command_append, {:not_appended, :denied}}}, @context)
+    end
+
+    test "keeps staged-shaped tuples whose head is not a raft_ex stage" do
+      assert %Error{reason: {:error, {:not_appended, :denied}}} =
+               Rpc.normalize({:error, {:not_appended, :denied}}, @context)
+    end
+
     test "preserves an existing error and fills missing context" do
       original = %Error{reason: :nodedown, operation: :put}
 

@@ -278,7 +278,7 @@ defmodule SuperCache.DistributedTest do
         Cache.get_by_match_object!(:_, {:product, :_, :_, :_, :_})
         |> Enum.sort_by(fn {:product, id, _, _, _} -> id end)
 
-      assert length(results) >= 2
+      assert Enum.count_until(results, 2) == 2
       assert Enum.any?(results, &match?({:product, "p-a", :eu, "W1", 1.0}, &1))
       assert Enum.any?(results, &match?({:product, "p-b", :us, "W2", 2.0}, &1))
     end

@@ -24,8 +24,18 @@ defmodule SuperCache.Cluster.RaftSubmitHardeningTest do
     :persistent_term.put(@pt_groups, [0])
     :persistent_term.put(@pt_started, true)
 
+    # Isolation: the reconciler's reformation cooldown must not leak
+    # between tests.
+    reconciler = SuperCache.Cluster.Raft.Group.Reconciler
+    old_formed = :persistent_term.get({reconciler, :last_formed, 0}, nil)
+    :persistent_term.erase({reconciler, :last_formed, 0})
+
     on_exit(fn ->
       RaftAdapterFake.uninstall()
+
+      if old_formed,
+        do: :persistent_term.put({reconciler, :last_formed, 0}, old_formed),
+        else: :persistent_term.erase({reconciler, :last_formed, 0})
 
       case previous_adapter do
         nil -> Application.delete_env(:super_cache, :raft_adapter)
@@ -46,7 +56,8 @@ defmodule SuperCache.Cluster.RaftSubmitHardeningTest do
   end
 
   test "backpressure is normalized and not retried" do
-    :ok = RaftAdapterFake.install(process_command: [{:error, :backpressure}])
+    :ok =
+      RaftAdapterFake.install(process_command: [{:error, {:command_append, :backpressure}}])
 
     assert {:error, %SuperCache.Cluster.Error{reason: :backpressure, mode: :raft}} =
              Raft.submit(0, {:put, {:k, 1}})
@@ -55,7 +66,7 @@ defmodule SuperCache.Cluster.RaftSubmitHardeningTest do
   end
 
   test "durable-write failure is normalized and not retried" do
-    :ok = RaftAdapterFake.install(process_command: [{:error, :wal_down}])
+    :ok = RaftAdapterFake.install(process_command: [{:error, {:wal_append, :wal_down}}])
 
     assert {:error, %SuperCache.Cluster.Error{reason: :wal_down, mode: :raft}} =
              Raft.submit(0, {:put, {:k, 1}})
@@ -66,7 +77,9 @@ defmodule SuperCache.Cluster.RaftSubmitHardeningTest do
   test "not_appended tuple is unwrapped to its reason" do
     :ok =
       RaftAdapterFake.install(
-        process_command: [{:error, {:not_appended, :cluster_change_not_permitted, %{}, []}}]
+        process_command: [
+          {:error, {:command_append, {:not_appended, :cluster_change_not_permitted, %{}, []}}}
+        ]
       )
 
     assert {:error, %SuperCache.Cluster.Error{reason: :cluster_change_not_permitted}} =
@@ -87,7 +100,7 @@ defmodule SuperCache.Cluster.RaftSubmitHardeningTest do
           ^leader, _timeout -> %{commit_index: 5}
           _server, _timeout -> %{commit_index: 7}
         end,
-        promote_member: [{:error, :catch_up_timeout}]
+        promote_member: [{:error, {:membership, :catch_up_timeout}}]
       )
 
     assert {:error, :committed_data_present} = Reconciler.reconcile(0)
@@ -105,7 +118,7 @@ defmodule SuperCache.Cluster.RaftSubmitHardeningTest do
         find_leader: [{:ok, leader}],
         members: [{:ok, [], leader}],
         key_metrics: %{},
-        promote_member: [{:error, :catch_up_timeout}],
+        promote_member: [{:error, {:membership, :catch_up_timeout}}],
         restart_server: [{:ok, self()}]
       )
 

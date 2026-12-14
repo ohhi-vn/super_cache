@@ -8,6 +8,7 @@ defmodule SuperCache.HealthMonitorDeepTest do
   use ExUnit.Case, async: false
 
   alias SuperCache.Cluster.{HealthMonitor, Manager, Metrics}
+  alias SuperCache.Cluster.Raft.Topology
 
   @pt_partition_map {Manager, :partition_map}
   @table HealthMonitor.HealthData
@@ -24,6 +25,9 @@ defmodule SuperCache.HealthMonitorDeepTest do
 
   setup do
     :ets.delete_all_objects(@table)
+    # Isolation: a stale raft topology status from an earlier test must not
+    # leak into these non-Raft health assertions.
+    :persistent_term.erase({Topology, :status})
     :ok
   end
 
@@ -56,6 +60,34 @@ defmodule SuperCache.HealthMonitorDeepTest do
     assert by_node[node()].status == :healthy
     assert health.status in [:healthy, :degraded]
     assert health.summary.healthy >= 1
+  end
+
+  test "stale raft topology does not degrade health in non-raft mode" do
+    now = System.monotonic_time(:millisecond)
+
+    :ets.insert(@table, [
+      {{node(), :connectivity}, %{status: :pass, latency_ms: 1, timestamp: now}},
+      {{node(), :replication}, %{status: :pass, timestamp: now}},
+      {{node(), :partitions}, %{status: :pass, timestamp: now}},
+      {{node(), :error_rate}, %{status: :pass, rate: 0.0, timestamp: now}}
+    ])
+
+    :persistent_term.put({Topology, :status}, %{
+      node_count: 1,
+      replication_factor: 2,
+      recommended_nodes: 3,
+      status: :underprovisioned,
+      evaluated_at: now
+    })
+
+    on_exit(fn -> :persistent_term.erase({Topology, :status}) end)
+
+    assert Manager.replication_mode() != :raft
+    assert Topology.status() == nil
+
+    health = HealthMonitor.cluster_health()
+    by_node = Map.new(health.nodes, fn n -> {n.node, n} end)
+    assert by_node[node()].status == :healthy
   end
 
   test "degraded connectivity yields degraded node status" do
@@ -237,6 +269,58 @@ defmodule SuperCache.HealthMonitorDeepTest do
     _ = HealthMonitor.replication_lag(idx)
 
     assert :ets.match_object(table, {{:health_probe, node(), :_}, :_}) == []
+  end
+
+  test "unhealthy local status is preserved under an underprovisioned raft topology" do
+    now = System.monotonic_time(:millisecond)
+
+    :ets.insert(@table, [
+      {{node(), :connectivity}, %{status: :fail, latency_ms: nil, timestamp: now}},
+      {{node(), :replication}, %{status: :pass, timestamp: now}},
+      {{node(), :partitions}, %{status: :pass, timestamp: now}},
+      {{node(), :error_rate}, %{status: :pass, rate: 0.0, timestamp: now}}
+    ])
+
+    previous_mode = SuperCache.Config.get_config(:replication_mode, :async)
+    SuperCache.Config.set_config(:replication_mode, :raft)
+
+    :persistent_term.put({Topology, :status}, %{
+      node_count: 1,
+      replication_factor: 2,
+      recommended_nodes: 3,
+      status: :underprovisioned,
+      evaluated_at: now
+    })
+
+    on_exit(fn ->
+      SuperCache.Config.set_config(:replication_mode, previous_mode)
+      :persistent_term.erase({Topology, :status})
+    end)
+
+    assert HealthMonitor.local_node_health().status == :unhealthy
+  end
+
+  test "raft tuning falls back to empty map on malformed raft config" do
+    previous = Application.get_env(:super_cache, :raft)
+    Application.put_env(:super_cache, :raft, "junk")
+
+    on_exit(fn ->
+      case previous do
+        nil -> Application.delete_env(:super_cache, :raft)
+        value -> Application.put_env(:super_cache, :raft, value)
+      end
+    end)
+
+    assert HealthMonitor.local_node_health().raft.tuning == %{}
+  end
+
+  test "cluster_health falls back to the local node when Manager is suspended" do
+    on_exit(fn -> :sys.resume(Manager) end)
+    :sys.suspend(Manager)
+
+    health = HealthMonitor.cluster_health()
+    assert [%{node: local}] = health.nodes
+    assert local == node()
   end
 
   test "stray handle_info messages keep the monitor alive" do

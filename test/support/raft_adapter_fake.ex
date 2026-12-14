@@ -33,7 +33,9 @@ defmodule SuperCache.Test.RaftAdapterFake do
   def stop(system), do: system_stop(system)
   def system_stop(system), do: call(:system_stop, [system], :ok)
   def find_leader(cluster_name), do: call(:find_leader, [cluster_name], {:error, :no_leader})
-  def members(server, timeout), do: call(:members, [server, timeout], {:error, :noproc})
+
+  def members(server, timeout),
+    do: call(:members, [server, timeout], {:error, {:rpc, :noproc}})
 
   def add_member(leader, server_id, timeout),
     do: call(:add_member, [leader, server_id, timeout], {:ok, [], :leader})
@@ -49,6 +51,9 @@ defmodule SuperCache.Test.RaftAdapterFake do
 
   def transfer_leadership(leader, target, timeout),
     do: call(:transfer_leadership, [leader, target, timeout], :ok)
+
+  def trigger_election(server, timeout),
+    do: call(:trigger_election, [server, timeout], :ok)
 
   def remove_member(leader, server_id, timeout),
     do: call(:remove_member, [leader, server_id, timeout], {:ok, [], :leader})

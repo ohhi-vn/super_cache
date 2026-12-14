@@ -41,8 +41,22 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
     :persistent_term.put(@pt_groups, [])
     :persistent_term.erase(@pt_started)
 
+    # Isolation: the reconciler's reformation cooldown must not leak
+    # between tests in this module.
+    old_formed =
+      Map.new([0, 1], fn idx ->
+        {idx, :persistent_term.get({Reconciler, :last_formed, idx}, nil)}
+      end)
+
+    Enum.each([0, 1], fn idx -> :persistent_term.erase({Reconciler, :last_formed, idx}) end)
+
     on_exit(fn ->
       RaftAdapterFake.uninstall()
+
+      Enum.each(old_formed, fn
+        {idx, nil} -> :persistent_term.erase({Reconciler, :last_formed, idx})
+        {idx, at} -> :persistent_term.put({Reconciler, :last_formed, idx}, at)
+      end)
 
       case :persistent_term.get(@previous_adapter, nil) do
         nil -> Application.delete_env(:super_cache, :raft_adapter)
@@ -104,6 +118,45 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
     assert Enum.any?(trace, &match?({:add_member, [_, _, :promotable, 1_000]}, &1))
   end
 
+  test "adapter delegates add_member/3, start_cluster, and metrics to the backend" do
+    alias SuperCache.Cluster.Raft.Adapter
+
+    server = {Group.name(0), node()}
+
+    assert {:ok, [], :leader} = Adapter.add_member(server, server, 1_000)
+
+    assert {:ok, [], []} =
+             Adapter.start_cluster(
+               :super_cache_raft,
+               :cluster,
+               {:machine, :m, %{}},
+               [server],
+               1_000
+             )
+
+    assert %{} = Adapter.server_metrics(server)
+    assert %{} = Adapter.cluster_metrics()
+    assert %{} = Adapter.cluster_metrics(:cluster)
+  end
+
+  test "adapter metrics delegate to RaftEx.Observability for the real backend" do
+    alias SuperCache.Cluster.Raft.Adapter
+
+    Application.delete_env(:super_cache, :raft_adapter)
+
+    result = Adapter.server_metrics({:no_such_server, node()})
+    assert is_map(result) or match?({:error, _}, result)
+  end
+
+  test "fake backend resolves empty response lists and zero-arity functions" do
+    alias SuperCache.Cluster.Raft.Adapter
+
+    :ok = RaftAdapterFake.install(members: [], process_command: [fn -> {:ok, :ok, :leader} end])
+
+    assert {:error, :noproc} = Adapter.members(:server, 1_000)
+    assert {:ok, :ok, :leader} = Adapter.process_command(:server, :cmd, 1_000)
+  end
+
   # ── Reconciler ──────────────────────────────────────────────────────────────
 
   test "reconcile ignores partitions owned by another primary" do
@@ -125,8 +178,8 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
   test "reconcile returns a cluster formation failure" do
     :ok =
       RaftAdapterFake.install(
-        restart_server: [{:error, :no_persisted_state}],
-        start_server: [{:error, :formation_failed}]
+        restart_server: [{:error, {:startup, :no_persisted_state}}],
+        start_server: [{:error, {:startup, :formation_failed}}]
       )
 
     assert {:error, {:start_failed, _}} = Reconciler.reconcile(0)
@@ -204,8 +257,8 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
         find_leader: [{:ok, leader}],
         members: [{:ok, [], leader}, {:ok, desired, leader}],
         promote_member: [
-          {:error, :not_caught_up},
-          {:error, :not_caught_up},
+          {:error, {:membership, :not_caught_up}},
+          {:error, {:membership, :not_caught_up}},
           {:ok, [], :leader}
         ]
       )
@@ -216,7 +269,7 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
       RaftAdapterFake.trace()
       |> Enum.filter(&match?({:promote_member, _}, &1))
 
-    assert length(promotions) == 3
+    assert Enum.count_until(promotions, 4) == 3
   end
 
   test "an already promotable member is promoted instead of re-added" do
@@ -227,7 +280,7 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
       RaftAdapterFake.install(
         find_leader: [{:ok, leader}],
         members: [{:ok, [], leader}, {:ok, desired, leader}],
-        add_member: [{:error, :already_member}]
+        add_member: [{:error, {:membership, :already_member}}]
       )
 
     assert :ok = Reconciler.reconcile(0)
@@ -265,6 +318,33 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
     assert :ok = Reconciler.reconcile(0)
   end
 
+  test "member removal retries while a cluster change is not yet permitted" do
+    leader = {:super_cache_raft_partition_0, node()}
+    desired = [{Group.name(0), node()}]
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        members: [
+          {:ok, [{Group.name(0), :gone}], leader},
+          {:ok, desired, leader}
+        ],
+        remove_member: [
+          {:error, {:membership, :cluster_change_not_permitted}},
+          {:error, {:membership, :cluster_change_not_permitted}},
+          {:ok, [], leader}
+        ]
+      )
+
+    assert :ok = Reconciler.reconcile(0)
+
+    removals =
+      RaftAdapterFake.trace()
+      |> Enum.filter(&match?({:remove_member, _}, &1))
+
+    assert Enum.count_until(removals, 4) == 3
+  end
+
   test "the last voter is not demoted or removed" do
     leader = {:super_cache_raft_partition_0, node()}
     stale_id = {Group.name(0), :old_node}
@@ -297,13 +377,13 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
       RaftAdapterFake.install(
         find_leader: [{:ok, leader}],
         members: [{:ok, [], leader}, {:ok, desired, leader}],
-        start_server: [{:error, :already_started}, :ok]
+        start_server: [{:error, {:startup, :already_started}}, :ok]
       )
 
     assert :ok = Reconciler.reconcile(0)
 
     trace = RaftAdapterFake.trace()
-    assert length(Enum.filter(trace, &match?({:start_server, _}, &1))) == 2
+    assert Enum.count_until(Enum.filter(trace, &match?({:start_server, _}, &1)), 3) == 2
     assert Enum.any?(trace, &match?({:stop_server, _}, &1))
   end
 
@@ -314,11 +394,18 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
       RaftAdapterFake.install(
         find_leader: [{:ok, leader}],
         members: [{:ok, [], leader}, {:ok, [{Group.name(0), node()}], leader}],
-        start_server: [{:error, :already_started}, {:error, :still_running}]
+        start_server: [
+          {:error, {:startup, :already_started}},
+          {:error, {:startup, :still_running}}
+        ]
       )
 
     assert :ok = Reconciler.reconcile(0)
-    assert length(Enum.filter(RaftAdapterFake.trace(), &match?({:start_server, _}, &1))) == 2
+
+    assert Enum.count_until(
+             Enum.filter(RaftAdapterFake.trace(), &match?({:start_server, _}, &1)),
+             3
+           ) == 2
   end
 
   test "membership that never converges eventually times out" do
@@ -342,7 +429,7 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
     :ok =
       RaftAdapterFake.install(
         find_leader: [{:ok, leader}],
-        members: [{:error, :noproc}]
+        members: [{:error, {:rpc, :noproc}}]
       )
 
     assert :ok = Reconciler.reconcile(0)
@@ -353,6 +440,196 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
     :persistent_term.put(@pt_map, %{0 => :invalid})
 
     assert {:error, %MatchError{}} = Reconciler.reconcile(0)
+  end
+
+  test "reconciler start_link reports the already-started reconciler" do
+    assert {:error, {:already_started, _pid}} = Reconciler.start_link([])
+  end
+
+  test "promotion tolerates an already-voter result" do
+    leader = {Group.name(0), :leader_node}
+    desired = [{Group.name(0), node()}]
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        members: [{:ok, [], leader}, {:ok, desired, leader}],
+        promote_member: [{:error, {:membership, :already_voter}}]
+      )
+
+    assert :ok = Reconciler.reconcile(0)
+  end
+
+  test "catch-up failure after a leader appears uses the safe-repair guard" do
+    leader = {Group.name(0), :leader_node}
+    register_local_server()
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:error, :no_leader}, {:ok, leader}],
+        members: [{:ok, [], leader}],
+        key_metrics: fn
+          ^leader, _timeout -> %{commit_index: 5}
+          _server, _timeout -> %{commit_index: 7}
+        end,
+        promote_member: [{:error, {:membership, :catch_up_timeout}}]
+      )
+
+    assert {:error, :committed_data_present} = Reconciler.reconcile(0)
+    refute Enum.any?(RaftAdapterFake.trace(), &match?({:restart_server, _}, &1))
+  end
+
+  test "second formation within the cooldown is skipped" do
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:error, :no_leader}],
+        restart_server: [{:ok, self()}]
+      )
+
+    assert :ok = Reconciler.reconcile(0)
+    assert {:error, :recently_formed} = Reconciler.reconcile(0)
+
+    restarts =
+      RaftAdapterFake.trace()
+      |> Enum.filter(&match?({:restart_server, _}, &1))
+
+    assert Enum.count_until(restarts, 2) == 1
+  end
+
+  test "formation tolerates a failing election trigger" do
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:error, :no_leader}],
+        restart_server: [{:ok, [], []}],
+        trigger_election: [fn _, _ -> raise "trigger down" end]
+      )
+
+    assert :ok = Reconciler.reconcile(0)
+  end
+
+  test "formation starts fresh when restart has no persisted state" do
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:error, :no_leader}],
+        restart_server: [{:error, {:startup, :name_not_registered}}],
+        start_server: [:ok]
+      )
+
+    assert :ok = Reconciler.reconcile(0)
+    assert Enum.any?(RaftAdapterFake.trace(), &match?({:start_server, _}, &1))
+  end
+
+  test "await_members survives transient members errors" do
+    leader = {Group.name(0), :leader_node}
+    desired = [{Group.name(0), node()}]
+    register_local_server()
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        members: [
+          {:ok, [], leader},
+          {:error, {:rpc, :noproc}},
+          {:ok, desired, leader}
+        ]
+      )
+
+    assert :ok = Reconciler.reconcile(0)
+  end
+
+  test "demote failures are reported and removal is skipped" do
+    leader = {:super_cache_raft_partition_0, node()}
+    desired = [{Group.name(0), node()}]
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        members: [
+          {:ok, [{Group.name(0), :gone}], leader},
+          {:ok, desired, leader}
+        ],
+        demote_member: [:weird_shape]
+      )
+
+    assert :ok = Reconciler.reconcile(0)
+    refute Enum.any?(RaftAdapterFake.trace(), &match?({:remove_member, _}, &1))
+  end
+
+  test "stale member is removed when a remaining voter uses the flat role shape" do
+    leader = {:super_cache_raft_partition_0, node()}
+    desired = [{Group.name(0), node()}]
+    stale = {Group.name(0), :gone}
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        members: [
+          {:ok, [stale, hd(desired)], leader},
+          {:ok, desired, leader}
+        ],
+        member_overview: %{cluster: %{stale => %{}, hd(desired) => %{membership: :voter}}}
+      )
+
+    assert :ok = Reconciler.reconcile(0)
+    assert Enum.any?(RaftAdapterFake.trace(), &match?({:demote_member, _}, &1))
+  end
+
+  test "stale member is removed when a remaining voter uses voter_status" do
+    leader = {:super_cache_raft_partition_0, node()}
+    desired = [{Group.name(0), node()}]
+    stale = {Group.name(0), :gone}
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        members: [
+          {:ok, [stale, hd(desired)], leader},
+          {:ok, desired, leader}
+        ],
+        member_overview: %{
+          cluster: %{stale => %{}, hd(desired) => %{voter_status: %{membership: :voter}}}
+        }
+      )
+
+    assert :ok = Reconciler.reconcile(0)
+    assert Enum.any?(RaftAdapterFake.trace(), &match?({:demote_member, _}, &1))
+  end
+
+  test "catch-up guard tolerates metrics failures and unknown partitions" do
+    leader = {Group.name(99), :leader_node}
+    register_process(Group.name(99))
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        members: [{:ok, [], leader}],
+        key_metrics: [{:error, :boom}],
+        promote_member: [{:error, {:membership, :catch_up_timeout}}],
+        restart_server: [{:ok, self()}]
+      )
+
+    assert :ok = Reconciler.reconcile(99)
+  end
+
+  test "catch-up guard tolerates a raising metrics probe" do
+    leader = {Group.name(0), :leader_node}
+    register_local_server()
+
+    if partition = SuperCache.Partition.get_partition_by_idx(0) do
+      SuperCache.Storage.delete_all(partition)
+    end
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        members: [{:ok, [], leader}],
+        key_metrics: [%{}, %{}, fn _, _ -> raise "metrics down" end],
+        promote_member: [{:error, {:membership, :catch_up_timeout}}],
+        restart_server: [{:ok, self()}]
+      )
+
+    assert :ok = Reconciler.reconcile(0)
+    assert Enum.any?(RaftAdapterFake.trace(), &match?({:restart_server, _}, &1))
   end
 
   # ── Leadership transfer ────────────────────────────────────────────────────
@@ -427,6 +704,67 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
     refute Enum.any?(RaftAdapterFake.trace(), &match?({:transfer_leadership, _}, &1))
   end
 
+  test "leadership transfer reports an unexpected find_leader shape" do
+    alias SuperCache.Cluster.Raft.Leadership
+
+    :persistent_term.put(@pt_started, true)
+    :ok = RaftAdapterFake.install(find_leader: [:weird_shape])
+
+    assert {:error, {:unexpected_find_leader, :weird_shape}} = Leadership.transfer(0, node())
+  end
+
+  test "leadership transfer proceeds without role or metrics information" do
+    alias SuperCache.Cluster.Raft.Leadership
+
+    :persistent_term.put(@pt_started, true)
+    leader = {Group.name(0), :old_node}
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        member_overview: %{},
+        key_metrics: %{},
+        transfer_leadership: [{:ok, [], leader}]
+      )
+
+    assert :ok = Leadership.transfer(0, node())
+  end
+
+  test "leadership transfer accepts the flat membership role shape" do
+    alias SuperCache.Cluster.Raft.Leadership
+
+    :persistent_term.put(@pt_started, true)
+    leader = {Group.name(0), :old_node}
+    target = {Group.name(0), node()}
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        member_overview: %{cluster: %{target => %{membership: :voter}}},
+        key_metrics: %{commit_index: 3}
+      )
+
+    assert :ok = Leadership.transfer(0, node())
+  end
+
+  test "leadership transfer surfaces engine transfer failures" do
+    alias SuperCache.Cluster.Raft.Leadership
+
+    :persistent_term.put(@pt_started, true)
+    leader = {Group.name(0), :old_node}
+    target = {Group.name(0), node()}
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, leader}],
+        member_overview: %{cluster: %{target => %{voter_status: %{membership: :voter}}}},
+        key_metrics: %{commit_index: 3},
+        transfer_leadership: [{:error, {:rpc, :boom}}]
+      )
+
+    assert {:error, {:error, :boom}} = Leadership.transfer(0, node())
+  end
+
   # ── Public façade ───────────────────────────────────────────────────────────
 
   test "submit returns the committed reply" do
@@ -455,20 +793,20 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
 
     :ok =
       RaftAdapterFake.install(
-        process_command: [{:error, :no_leader}, {:ok, :ok, :leader}],
+        process_command: [{:error, {:command_append, :no_leader}}, {:ok, :ok, :leader}],
         find_leader: [{:ok, {:super_cache_raft_partition_0, node()}}]
       )
 
     assert {:ok, :ok} = Raft.submit(0, {:put, {:key, 1}})
 
     trace = RaftAdapterFake.trace()
-    assert length(Enum.filter(trace, &match?({:process_command, _}, &1))) == 2
+    assert Enum.count_until(Enum.filter(trace, &match?({:process_command, _}, &1)), 3) == 2
     assert Enum.any?(trace, &match?({:find_leader, _}, &1))
   end
 
   test "submit does not reconcile when this node is not primary" do
     :persistent_term.put(@pt_map, %{0 => {:remote_node, []}})
-    :ok = RaftAdapterFake.install(process_command: [{:error, :no_leader}])
+    :ok = RaftAdapterFake.install(process_command: [{:error, {:command_append, :no_leader}}])
 
     assert {:error, %SuperCache.Cluster.Error{reason: :no_leader}} =
              Raft.submit(0, {:put, {:key, 1}})
@@ -479,7 +817,7 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
   test "submit follows an explicit leader redirect" do
     :ok =
       RaftAdapterFake.install(
-        process_command: [{:error, {:not_leader, :other}}, {:ok, :ok, :other}]
+        process_command: [{:error, {:command_append, {:not_leader, :other}}}, {:ok, :ok, :other}]
       )
 
     assert {:ok, :ok} = Raft.submit(0, {:put, {:key, 1}})
@@ -491,10 +829,10 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
     assert elem(second_server, 1) == :other
   end
 
-  test "submit uses find_leader for a bare not_leader reply" do
+  test "submit uses find_leader for a staged not_leader reply" do
     :ok =
       RaftAdapterFake.install(
-        process_command: [{:error, :not_leader}, {:ok, :ok, :leader}],
+        process_command: [{:error, {:command_append, :not_leader}}, {:ok, :ok, :leader}],
         find_leader: [{:ok, {:super_cache_raft_partition_0, :leader}}]
       )
 
@@ -510,7 +848,7 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
   test "submit fails when no leader can be discovered" do
     :ok =
       RaftAdapterFake.install(
-        process_command: [{:error, :not_leader}],
+        process_command: [{:error, {:command_append, :not_leader}}],
         find_leader: [{:error, :no_leader}]
       )
 
@@ -536,6 +874,65 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
     assert server == {Group.name(0), :remote_node}
   end
 
+  test "submit returns a non-:ok committed reply as-is" do
+    :ok = RaftAdapterFake.install(process_command: [{:ok, :some_reply, :leader}])
+
+    assert {:ok, :some_reply} = Raft.submit(0, {:put, {:key, 1}})
+  end
+
+  test "submit acknowledges an already-applied reply as success" do
+    :ok = RaftAdapterFake.install(process_command: [{:ok, {:ok, :already_applied}, :leader}])
+
+    assert {:ok, :ok} = Raft.submit(0, {:put, {:key, 1}})
+  end
+
+  test "submit surfaces an error reply from the state machine" do
+    :ok = RaftAdapterFake.install(process_command: [{:ok, {:error, :apply_failed}, :leader}])
+
+    assert {:error, %SuperCache.Cluster.Error{reason: :apply_failed}} =
+             Raft.submit(0, {:put, {:key, 1}})
+  end
+
+  test "submit normalizes an unexpected result shape" do
+    :ok = RaftAdapterFake.install(process_command: [:weird_shape])
+
+    assert {:error, %SuperCache.Cluster.Error{reason: :weird_shape}} =
+             Raft.submit(0, {:put, {:key, 1}})
+  end
+
+  test "submit follows a rediscovered leader after a nodedown exit" do
+    leader = {:super_cache_raft_partition_0, :leader_node}
+
+    :ok =
+      RaftAdapterFake.install(
+        process_command: [{:error, {:exit, {:nodedown, :node}}}, {:ok, :ok, :leader}],
+        find_leader: [{:ok, leader}]
+      )
+
+    assert {:ok, :ok} = Raft.submit(0, {:put, {:key, 1}})
+  end
+
+  test "submit reports nodedown when no leader can be rediscovered" do
+    :ok =
+      RaftAdapterFake.install(
+        process_command: [{:error, {:exit, {:nodedown, :node}}}],
+        find_leader: [{:error, :no_leader}]
+      )
+
+    assert {:error, %SuperCache.Cluster.Error{reason: {:exit, {:nodedown, :node}}}} =
+             Raft.submit(0, {:put, {:key, 1}})
+  end
+
+  test "submit unwraps a two-element not_appended tuple" do
+    :ok =
+      RaftAdapterFake.install(
+        process_command: [{:error, {:command_append, {:not_appended, :denied}}}]
+      )
+
+    assert {:error, %SuperCache.Cluster.Error{reason: {:not_appended, :denied}}} =
+             Raft.submit(0, {:put, {:key, 1}})
+  end
+
   # ── Group lifecycle ─────────────────────────────────────────────────────────
 
   test "group start waits for a replica server owned by another primary" do
@@ -550,6 +947,99 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
     :persistent_term.put(@pt_map, %{0 => {:remote_node, []}})
 
     assert {:error, :server_not_started} = Group.start(0)
+  end
+
+  test "ensure_started starts an untracked local group" do
+    register_local_server()
+
+    assert :ok = Group.ensure_started(0)
+    assert 0 in Group.tracked()
+  end
+
+  test "status reports follower role and flat member roles" do
+    register_local_server()
+    self_id = {Group.name(0), node()}
+    other = {Group.name(0), :leader_node}
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:ok, other}],
+        members: [{:ok, [other, self_id], other}],
+        key_metrics: %{commit_index: 3, term: 2},
+        member_overview: %{cluster: %{other => %{membership: :voter}, self_id => %{}}}
+      )
+
+    status = Group.status(0)
+    assert status.role == :follower
+    assert status.leader == other
+    assert status.member_roles == %{other => :voter, self_id => :unknown}
+    assert status.metrics == %{commit_index: 3, term: 2}
+  end
+
+  test "status reports unknown role when leader, members, and metrics are unavailable" do
+    register_local_server()
+
+    :ok =
+      RaftAdapterFake.install(
+        find_leader: [{:error, :no_leader}],
+        members: [{:error, {:rpc, :noproc}}],
+        key_metrics: [{:error, :boom}],
+        member_overview: %{}
+      )
+
+    status = Group.status(0)
+    assert status.running == true
+    assert status.role == :unknown
+    assert status.leader == nil
+    assert status.members == []
+    assert status.metrics == %{}
+    assert status.member_roles == %{}
+  end
+
+  test "status falls back to the not-running map when leader lookup raises" do
+    register_local_server()
+
+    :ok = RaftAdapterFake.install(find_leader: [fn _ -> raise "leader down" end])
+
+    assert %{running: false, role: :unknown, member_count: 0} = Group.status(0)
+  end
+
+  test "status reports not-running for an unregistered partition" do
+    status = Group.status(1)
+    assert status.running == false
+    assert status.role == :unknown
+    assert status.member_count == 0
+  end
+
+  test "all_status returns [] when group tracking is corrupted" do
+    :persistent_term.put(@pt_groups, :garbage)
+    assert Group.all_status() == []
+  end
+
+  test "prepare_member to an unreachable node returns a caught error" do
+    assert {:error, _} = Group.prepare_member(0, :"ghost_node@127.0.0.1")
+  end
+
+  test "prepare_member_local clears local state and tolerates unknown partitions" do
+    assert :ok = Group.prepare_member_local(0)
+    assert :ok = Group.prepare_member_local(99)
+  end
+
+  test "prepare_member_local surfaces force-delete failures as caught errors" do
+    :ok = RaftAdapterFake.install(force_delete_server: [fn _, _ -> raise "boom" end])
+
+    assert {:error, {:error, %RuntimeError{message: "boom"}}} = Group.prepare_member_local(0)
+  end
+
+  test "prepare_member_local does not crash after the app stops" do
+    on_exit(fn ->
+      unless SuperCache.started?(), do: SuperCache.start!()
+    end)
+
+    SuperCache.stop()
+
+    result = Group.prepare_member_local(0)
+    assert result == :ok or match?({:error, _}, result)
   end
 
   test "group stop reports a server that refuses to go away" do
@@ -606,7 +1096,12 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
     :persistent_term.put(@pt_groups, [0, 1])
 
     assert :ok = Group.stop_all()
-    assert length(Enum.filter(RaftAdapterFake.trace(), &match?({:stop_server, _}, &1))) == 2
+
+    assert Enum.count_until(
+             Enum.filter(RaftAdapterFake.trace(), &match?({:stop_server, _}, &1)),
+             3
+           ) == 2
+
     assert Group.tracked() == []
   end
 
@@ -688,7 +1183,10 @@ defmodule SuperCache.Cluster.RaftAdapterCoverageTest do
 
     assert wait_until(
              fn ->
-               length(Enum.filter(RaftAdapterFake.trace(), &match?({:stop_server, _}, &1))) >= 2
+               Enum.count_until(
+                 Enum.filter(RaftAdapterFake.trace(), &match?({:stop_server, _}, &1)),
+                 2
+               ) == 2
              end,
              2_000
            )

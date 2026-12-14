@@ -17,6 +17,14 @@ defmodule SuperCache.BufferTest do
 
   @buffer_1 :"SuperCache.Buffer_1"
 
+  test "stop tolerates a corrupted buffer registry" do
+    on_exit(fn -> Buffer.start(2) end)
+
+    :persistent_term.put({SuperCache.Buffer, :buffer_names}, {12_345})
+
+    assert :ok = Buffer.stop()
+  end
+
   test "enqueue flushes buffered data into the cache" do
     SuperCache.delete_by_match!(:_, {:lazy_flush, :_, :_})
 

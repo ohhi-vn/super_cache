@@ -153,7 +153,7 @@ defmodule SuperCache.Cluster.NetworkPartitionTest do
       end)
       |> Enum.take(5)
 
-    assert length(keys) == 5, "could not find five keys primaryed on this node"
+    assert Enum.count_until(keys, 6) == 5, "could not find five keys primaryed on this node"
 
     for key <- keys do
       assert true = SuperCache.put!({key, "written-during-partition"})
@@ -205,6 +205,66 @@ defmodule SuperCache.Cluster.NetworkPartitionTest do
     assert await_convergence(15_000)
 
     assert_node_has(node2, key, key, [{key, "isolated-value"}], 15_000)
+  end
+
+  test "sync writes on both sides of a partition survive the heal", %{
+    node1: node1,
+    node2: node2
+  } do
+    SuperCache.Config.set_config(:replication_mode, :sync)
+    :erpc.call(node2, SuperCache.Config, :set_config, [:replication_mode, :sync], 5_000)
+
+    on_exit(fn ->
+      SuperCache.Config.set_config(:replication_mode, :async)
+
+      try do
+        :erpc.call(node2, SuperCache.Config, :set_config, [:replication_mode, :async], 5_000)
+      catch
+        _, _ -> :ok
+      end
+    end)
+
+    majority_key = key_with_primary("sync_majority", node())
+    isolated_key = key_with_primary("sync_isolated", node2)
+
+    set_view(node(), [node(), node1])
+    set_view(node1, [node(), node1])
+    set_view(node2, [node2])
+
+    assert wait_until(
+             fn ->
+               live_on(node()) == Enum.sort([node(), node1]) and live_on(node2) == [node2]
+             end,
+             10_000
+           ),
+           "cluster did not split into {majority, isolated peer}"
+
+    # Majority-side sync write commits against the surviving copies.
+    assert true = SuperCache.put!({majority_key, "sync-majority"})
+    assert_node_has(node(), majority_key, majority_key, [{majority_key, "sync-majority"}], 10_000)
+    assert_node_has(node1, majority_key, majority_key, [{majority_key, "sync-majority"}], 10_000)
+
+    # Isolated-side sync write commits locally in the singleton quorum.
+    assert true =
+             :erpc.call(node2, SuperCache, :put!, [{isolated_key, "sync-isolated"}], 10_000)
+
+    assert node_read(node2, isolated_key, isolated_key) == [{isolated_key, "sync-isolated"}]
+
+    restore_view(node(), [node(), node1, node2])
+    restore_view(node1, [node(), node1, node2])
+    restore_view(node2, [node(), node1, node2])
+    assert await_convergence(15_000)
+
+    for {key, value} <- [
+          {majority_key, "sync-majority"},
+          {isolated_key, "sync-isolated"}
+        ] do
+      {primary, replicas} = Manager.get_replicas(SuperCache.Partition.get_partition_order(key))
+
+      for target <- Enum.uniq([primary | replicas]) do
+        assert_node_has(target, key, key, [{key, value}], 15_000)
+      end
+    end
   end
 
   test "membership converges again after a full three-way split", %{node1: node1, node2: node2} do

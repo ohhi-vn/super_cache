@@ -184,7 +184,7 @@ defmodule SuperCache.PeerCoverageTest do
   # ════════════════════════════════════════════════════════════════════════════
 
   test "setup produced a healthy two-node cluster" do
-    assert length(Manager.live_nodes()) == 2
+    assert Enum.count_until(Manager.live_nodes(), 3) == 2
 
     {primary, replicas} = Manager.get_replicas(0)
     assert primary in Manager.live_nodes()

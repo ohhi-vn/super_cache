@@ -530,25 +530,9 @@ defmodule SuperCache.KeyValue do
 
   @doc false
   def local_replace(kv_name, key, value) do
-    partition = Partition.get_partition(kv_name)
-    ets_key = {:kv, kv_name, key}
-
-    case table_type() do
-      t when t in [:set, :ordered_set] ->
-        write_result(kv_name, partition, [{:put, {ets_key, value}}], :ok)
-
-      _ ->
-        # :bag / :duplicate_bag — delete all records for key, then insert new one
-        write_result(
-          kv_name,
-          partition,
-          [
-            {:delete, ets_key},
-            {:put, {ets_key, value}}
-          ],
-          :ok
-        )
-    end
+    # Replace has identical write semantics to update: one value per key on
+    # :set/:ordered_set, delete-all-then-insert on :bag/:duplicate_bag.
+    local_update(kv_name, key, value)
   end
 
   # Apply ops through the shared replication helper and map `:ok` to the
@@ -638,6 +622,12 @@ defmodule SuperCache.KeyValue do
     partition = Partition.get_partition(kv_name)
     ets_key = {:kv, kv_name, key}
 
+    put_kv_local(ets_key, partition, value)
+  end
+
+  # Single-value put honoring the configured table type: atomic
+  # update_element on :set/:ordered_set, delete-then-insert otherwise.
+  defp put_kv_local(ets_key, partition, value) do
     case table_type() do
       t when t in [:set, :ordered_set] ->
         Storage.update_element(ets_key, partition, {2, value}, {ets_key, value})
@@ -663,14 +653,7 @@ defmodule SuperCache.KeyValue do
 
     new_value = fun.(current)
 
-    case table_type() do
-      t when t in [:set, :ordered_set] ->
-        Storage.update_element(ets_key, partition, {2, new_value}, {ets_key, new_value})
-
-      _ ->
-        Storage.delete(ets_key, partition)
-        Storage.put({ets_key, new_value}, partition)
-    end
+    put_kv_local(ets_key, partition, new_value)
 
     new_value
   end
@@ -694,18 +677,6 @@ defmodule SuperCache.KeyValue do
 
   # Local-mode only: replace all values for a key.
   defp local_replace_local(kv_name, key, value) do
-    partition = Partition.get_partition(kv_name)
-    ets_key = {:kv, kv_name, key}
-
-    case table_type() do
-      t when t in [:set, :ordered_set] ->
-        Storage.update_element(ets_key, partition, {2, value}, {ets_key, value})
-
-      _ ->
-        Storage.delete(ets_key, partition)
-        Storage.put({ets_key, value}, partition)
-    end
-
-    :ok
+    local_update_local(kv_name, key, value)
   end
 end

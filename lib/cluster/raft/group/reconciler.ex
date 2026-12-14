@@ -13,13 +13,17 @@ defmodule SuperCache.Cluster.Raft.Group.Reconciler do
       the current partition map so the group converges; survivors recover
       their persisted logs and the new member catches up from the group.
       Reformation after a member departure is a pure-removal change: no
-      committed entry is deleted to make it happen.
+      committed entry is deleted to make it happen. Forced reformations are
+      cooldown-limited per group so repeated reconcile triggers cannot
+      destroy an in-progress election by restarting every server again.
 
   A join that cannot converge is different: when a member fails to catch up
   (`:catch_up_timeout`/`:not_caught_up`) while the group holds committed
   data, reconciliation reports a failure instead of rebuilding the group
   from scratch with an empty log, so committed entries are never discarded
-  by a catch-up repair.
+  by a catch-up repair. Engine failures arrive staged from raft_ex 0.8
+  (`{:membership, :not_caught_up}`, `{:rpc, :noproc}`, …) and are unwrapped
+  to these bare causes at the Adapter boundary before classification.
 
   Starting a member that still runs a stale server (for example a self-only
   group formed before the rest of the cluster was visible) first stops that
@@ -180,17 +184,28 @@ defmodule SuperCache.Cluster.Raft.Group.Reconciler do
 
         Enum.each(to_remove, &leave(&1, leader))
 
-        case join_all(to_add, leader, desired, cluster_name, partition_idx) do
-          :ok ->
-            case await_members(leader, desired, @membership_timeout) do
-              :ok ->
-                # Only stop removed servers once their removal is committed.
-                Enum.each(to_remove, &stop_server/1)
-                :ok
+        join_and_await(
+          leader,
+          desired,
+          cluster_name,
+          partition_idx,
+          to_add,
+          to_remove
+        )
 
-              {:error, _} = err ->
-                err
-            end
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp join_and_await(leader, desired, cluster_name, partition_idx, to_add, to_remove) do
+    case join_all(to_add, leader, desired, cluster_name, partition_idx) do
+      :ok ->
+        case await_members(leader, desired, @membership_timeout) do
+          :ok ->
+            # Only stop removed servers once their removal is committed.
+            Enum.each(to_remove, &stop_server/1)
+            :ok
 
           {:error, _} = err ->
             err
@@ -271,18 +286,22 @@ defmodule SuperCache.Cluster.Raft.Group.Reconciler do
           :ok
 
         {:error, :not_caught_up} ->
-          case await_catch_up(leader, server_id, deadline) do
-            :ok ->
-              Process.sleep(100)
-              promote_when_caught_up(leader, server_id, deadline)
-
-            {:error, _} = error ->
-              error
-          end
+          retry_promote_after_catch_up(leader, server_id, deadline)
 
         {:error, _} = error ->
           error
       end
+    end
+  end
+
+  defp retry_promote_after_catch_up(leader, server_id, deadline) do
+    case await_catch_up(leader, server_id, deadline) do
+      :ok ->
+        Process.sleep(100)
+        promote_when_caught_up(leader, server_id, deadline)
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -395,12 +414,42 @@ defmodule SuperCache.Cluster.Raft.Group.Reconciler do
 
       {:error, :last_voter}
     else
-      with {:ok, _, _} <- Adapter.demote_member(leader, server_id, @membership_timeout),
-           {:ok, _, _} <- Adapter.remove_member(leader, server_id, @membership_timeout) do
+      deadline = :erlang.monotonic_time(:millisecond) + @promotion_timeout
+
+      with :ok <- membership_change(:demote_member, leader, server_id, deadline),
+           :ok <- membership_change(:remove_member, leader, server_id, deadline) do
         :ok
       else
         other ->
           Logger.warning("super_cache, raft.group, remove_member failed: #{inspect(other)}")
+          {:error, other}
+      end
+    end
+  end
+
+  # The engine permits only one cluster change at a time and rejects the
+  # next one with :cluster_change_not_permitted until the previous entry
+  # commits (e.g. remove immediately after demote, or any change right
+  # after a new leader's no-op). That signal is transient: retry until the
+  # deadline instead of abandoning the removal after a single attempt.
+  defp membership_change(fun, leader, server_id, deadline) do
+    remaining = deadline - :erlang.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, :cluster_change_not_permitted}
+    else
+      case apply(Adapter, fun, [leader, server_id, min(remaining, @membership_timeout)]) do
+        {:ok, _, _} ->
+          :ok
+
+        {:error, :cluster_change_not_permitted} ->
+          Process.sleep(200)
+          membership_change(fun, leader, server_id, deadline)
+
+        {:error, _} = error ->
+          error
+
+        other ->
           {:error, other}
       end
     end
@@ -478,6 +527,25 @@ defmodule SuperCache.Cluster.Raft.Group.Reconciler do
     _ -> false
   end
 
+  # Minimum interval between forced reformations of the same group.
+  # Reformation stops and restarts every member server; repeating it on
+  # every reconcile trigger (health probes and write retries can trigger
+  # one every few seconds) destroys in-progress elections faster than they
+  # can complete — a livelock where the group never elects because it is
+  # perpetually being restarted. The cooldown lets a just-formed group
+  # elect undisturbed; subsequent reconciles during the window go through
+  # the normal leader path once a leader emerges. 15s is several times the
+  # maximum election timeout (default 2s), so an undisturbed election has
+  # ample time to complete.
+  @reform_cooldown_ms 15_000
+
+  defp recently_formed?(partition_idx) do
+    case :persistent_term.get({__MODULE__, :last_formed, partition_idx}, nil) do
+      nil -> false
+      at -> :erlang.monotonic_time(:millisecond) - at < @reform_cooldown_ms
+    end
+  end
+
   # No leader: stop every desired member's server (they may hold stale group
   # state) and bring the cluster back from the current partition map.
   # Each member recovers its persisted server when it has one and starts
@@ -485,6 +553,24 @@ defmodule SuperCache.Cluster.Raft.Group.Reconciler do
   # instead of wiped. A member that genuinely never recovers still fails
   # loudly instead of hanging the group.
   defp form_cluster(desired, cluster_name, partition_idx) do
+    if recently_formed?(partition_idx) do
+      Logger.info(
+        "super_cache, raft.group, skipping reformation of #{inspect(cluster_name)}: " <>
+          "formed recently, election in progress"
+      )
+
+      {:error, :recently_formed}
+    else
+      do_form_cluster(desired, cluster_name, partition_idx)
+    end
+  end
+
+  defp do_form_cluster(desired, cluster_name, partition_idx) do
+    :persistent_term.put(
+      {__MODULE__, :last_formed, partition_idx},
+      :erlang.monotonic_time(:millisecond)
+    )
+
     Logger.info(
       "super_cache, raft.group, forming #{inspect(cluster_name)} with " <>
         "#{length(desired)} member(s)"
@@ -496,6 +582,14 @@ defmodule SuperCache.Cluster.Raft.Group.Reconciler do
     results =
       Enum.map(desired, &recover_or_start_server(&1, cluster_name, partition_idx, desired))
 
+    # Servers restarted with an empty log enter follower state without an
+    # armed election timeout (`Server.new?` in raft_ex), so they never
+    # elect on their own; the engine's own formation path triggers an
+    # election on the seed for the same reason. Mirror that here so a
+    # reformed group can actually elect a leader. Best-effort: a member
+    # that failed to start simply cannot be triggered.
+    trigger_seed_election(desired)
+
     case Enum.filter(results, &match?({:error, _}, &1)) do
       [] ->
         :ok
@@ -505,6 +599,13 @@ defmodule SuperCache.Cluster.Raft.Group.Reconciler do
 
         {:error, {:start_failed, failures}}
     end
+  end
+
+  defp trigger_seed_election([seed | _]) do
+    Adapter.trigger_election(seed, @membership_timeout)
+    :ok
+  catch
+    _, _ -> :ok
   end
 
   defp recover_or_start_server(server_id, cluster_name, partition_idx, desired) do

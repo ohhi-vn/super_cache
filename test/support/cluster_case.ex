@@ -87,7 +87,7 @@ defmodule SuperCache.ClusterCase do
     assert wait_until(
              fn ->
                try do
-                 length(Manager.live_nodes()) == 3
+                 Enum.count_until(Manager.live_nodes(), 4) == 3
                catch
                  _, _ -> false
                end

@@ -178,7 +178,7 @@ defmodule SuperCache.Distributed.StackTest do
     assert 100 == Stack.pop("s")
 
     all = Stack.get_all("s")
-    assert length(all) == 9
+    assert Enum.count_until(all, 10) == 9
     assert 0 == Stack.count("s")
 
     Stack.push("s", :after_drain)

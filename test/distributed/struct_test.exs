@@ -96,7 +96,7 @@ defmodule SuperCache.Distributed.StructTest do
     people = for i <- 1..3, do: %Person{id: i, name: "P#{i}", age: i}
     Enum.each(people, &DStruct.add/1)
     {:ok, results} = DStruct.get_all(%Person{}, read_mode: :primary)
-    assert length(results) == 3
+    assert Enum.count_until(results, 4) == 3
     assert Enum.sort_by(results, & &1.id) == Enum.sort_by(people, & &1.id)
   end
 
@@ -126,7 +126,7 @@ defmodule SuperCache.Distributed.StructTest do
     people = for i <- 1..5, do: %Person{id: i, name: "Person #{i}", age: 20 + i}
     Enum.each(people, &DStruct.add/1)
     {:ok, results} = DStruct.get_all(%Person{})
-    assert length(results) == 5
+    assert Enum.count_until(results, 6) == 5
     assert Enum.sort_by(results, & &1.id) == Enum.sort_by(people, & &1.id)
   end
 
@@ -139,8 +139,8 @@ defmodule SuperCache.Distributed.StructTest do
     DStruct.add(%Product{sku: 10, name: "Widget", price: 5.0})
     {:ok, people} = DStruct.get_all(%Person{})
     {:ok, products} = DStruct.get_all(%Product{})
-    assert length(people) == 1
-    assert length(products) == 1
+    assert Enum.count_until(people, 2) == 1
+    assert Enum.count_until(products, 2) == 1
     assert hd(people).__struct__ == Person
     assert hd(products).__struct__ == Product
   end
@@ -179,7 +179,7 @@ defmodule SuperCache.Distributed.StructTest do
     DStruct.remove_all(%Person{})
     assert {:ok, []} = DStruct.get_all(%Person{})
     {:ok, products} = DStruct.get_all(%Product{})
-    assert length(products) == 1
+    assert Enum.count_until(products, 2) == 1
   end
 
   ## replication_mode: :strong (3PC) ────────────────────────────────────────────
@@ -228,7 +228,7 @@ defmodule SuperCache.Distributed.StructTest do
     Enum.each(people, &DStruct.add/1)
 
     {:ok, all} = DStruct.get_all(%Person{})
-    assert length(all) == 10
+    assert Enum.count_until(all, 11) == 10
 
     DStruct.add(%Person{id: 1, name: "Updated", age: 99})
     assert {:ok, %Person{name: "Updated", age: 99}} = DStruct.get(%Person{id: 1})
@@ -239,7 +239,7 @@ defmodule SuperCache.Distributed.StructTest do
     DStruct.remove(%Person{id: 5})
     assert {:error, :not_found} = DStruct.get(%Person{id: 5})
     {:ok, remaining} = DStruct.get_all(%Person{})
-    assert length(remaining) == 9
+    assert Enum.count_until(remaining, 10) == 9
 
     DStruct.remove_all(%Person{})
     assert {:ok, []} = DStruct.get_all(%Person{})

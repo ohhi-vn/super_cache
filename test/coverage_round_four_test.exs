@@ -976,7 +976,7 @@ defmodule SuperCache.CoverageRoundFourTest do
       assert {:ok, _} = Struct.add(%User{id: 12, name: "y"})
 
       assert {:ok, users} = Struct.get_all(%User{})
-      assert length(users) >= 2
+      assert Enum.count_until(users, 2) == 2
     end
 
     test "fetching the key field from a foreign primary raises through" do

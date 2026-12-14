@@ -82,6 +82,26 @@ defmodule SuperCache.BootstrapTest do
       assert SuperCache.started?() == true
     end
 
+    test "invalid cluster mode, num_partition, and table_type are rejected" do
+      assert_raise ArgumentError, ~r/unsupported cluster mode/, fn ->
+        Bootstrap.start!(key_pos: 0, partition_pos: 0, cluster: :bogus)
+      end
+
+      refute SuperCache.started?()
+
+      assert_raise ArgumentError, ~r/num_partition must be a positive integer/, fn ->
+        Bootstrap.start!(key_pos: 0, partition_pos: 0, num_partition: "many")
+      end
+
+      refute SuperCache.started?()
+
+      assert_raise ArgumentError, ~r/unsupported table_type/, fn ->
+        Bootstrap.start!(key_pos: 0, partition_pos: 0, table_type: :bogus)
+      end
+
+      refute SuperCache.started?()
+    end
+
     test "multiple start/stop cycles work" do
       for _ <- 1..3 do
         Bootstrap.start!()
@@ -313,7 +333,7 @@ defmodule SuperCache.BootstrapTest do
       Bootstrap.start!(key_pos: 0, partition_pos: 0, num_partition: 4)
 
       partitions = Partition.get_all_partition()
-      assert length(partitions) == 4
+      assert Enum.count_until(partitions, 5) == 4
     end
 
     test "partition names follow the configured prefix" do
@@ -328,14 +348,14 @@ defmodule SuperCache.BootstrapTest do
       Bootstrap.start!(key_pos: 0, partition_pos: 0, num_partition: 1)
 
       partitions = Partition.get_all_partition()
-      assert length(partitions) == 1
+      assert Enum.count_until(partitions, 2) == 1
     end
 
     test "many partitions work" do
       Bootstrap.start!(key_pos: 0, partition_pos: 0, num_partition: 32)
 
       partitions = Partition.get_all_partition()
-      assert length(partitions) == 32
+      assert Enum.count_until(partitions, 33) == 32
     end
   end
 
@@ -365,7 +385,7 @@ defmodule SuperCache.BootstrapTest do
       Bootstrap.start!(key_pos: 0, partition_pos: 0, num_partition: 4)
 
       # Verify partitions exist
-      assert length(Partition.get_all_partition()) == 4
+      assert Enum.count_until(Partition.get_all_partition(), 5) == 4
 
       Bootstrap.stop()
 
@@ -433,7 +453,7 @@ defmodule SuperCache.BootstrapTest do
       SuperCache.put!({:dup, 1})
       SuperCache.put!({:dup, 2})
       result = SuperCache.get!({:dup, nil})
-      assert length(result) == 1
+      assert Enum.count_until(result, 2) == 1
       assert result == [{:dup, 2}]
     end
 
@@ -443,7 +463,7 @@ defmodule SuperCache.BootstrapTest do
       SuperCache.put!({:dup, 1})
       SuperCache.put!({:dup, 2})
       result = SuperCache.get!({:dup, nil})
-      assert length(result) == 2
+      assert Enum.count_until(result, 3) == 2
     end
 
     test ":duplicate_bag table allows exact duplicate records" do
@@ -452,7 +472,7 @@ defmodule SuperCache.BootstrapTest do
       SuperCache.put!({:dup, 1})
       SuperCache.put!({:dup, 1})
       result = SuperCache.get!({:dup, nil})
-      assert length(result) == 2
+      assert Enum.count_until(result, 3) == 2
     end
   end
 

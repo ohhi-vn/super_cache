@@ -338,4 +338,11 @@ defmodule SuperCache.ConfigTest do
       assert Config.get_partition!({:only_element}) == :only_element
     end
   end
+
+  describe "terminate/2" do
+    test "logs the key count and returns :ok" do
+      assert :ok = Config.terminate(:normal, %{a: 1, b: 2})
+      assert :ok = Config.terminate(:shutdown, nil)
+    end
+  end
 end

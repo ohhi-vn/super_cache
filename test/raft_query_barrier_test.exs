@@ -85,7 +85,9 @@ defmodule SuperCache.Cluster.RaftQueryBarrierTest do
   end
 
   test "unavailable quorum fails the consistent read and counts a Raft failure", %{key: key} do
-    :ok = RaftAdapterFake.install(consistent_query: [{:error, :no_leader}])
+    :ok =
+      RaftAdapterFake.install(consistent_query: [{:error, {:rpc, {:transport_call, :no_leader}}}])
+
     before = Map.get(Metrics.get_all(:replication), :raft_failures, 0)
 
     assert_raise SuperCache.Cluster.Error, ~r/no_leader/, fn ->
@@ -97,6 +99,24 @@ defmodule SuperCache.Cluster.RaftQueryBarrierTest do
 
     assert reason == :no_leader
     assert Map.get(Metrics.get_all(:replication), :raft_failures, 0) > before
+  end
+
+  test "staged transport failure fails the primary read barrier", %{key: key} do
+    :ok = RaftAdapterFake.install(leader_query: [{:error, {:transport_call, :timeout}}])
+
+    assert {:error, %SuperCache.Cluster.Error{reason: :timeout}} =
+             SuperCache.get(key, read_mode: :primary)
+  end
+
+  test "barrier normalizes bare :ok, timeout, and unexpected query results" do
+    :ok = RaftAdapterFake.install(local_query: [:ok])
+    assert :ok = Query.barrier(:local, 0)
+
+    :ok = RaftAdapterFake.install(local_query: [{:timeout, :server}])
+    assert {:error, :timeout} = Query.barrier(:local, 0)
+
+    :ok = RaftAdapterFake.install(local_query: [:unexpected_shape])
+    assert {:error, :unexpected_shape} = Query.barrier(:local, 0)
   end
 
   test "barrier uses the configured MFA and is a no-op without Raft" do

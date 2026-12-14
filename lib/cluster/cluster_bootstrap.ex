@@ -83,6 +83,7 @@ defmodule SuperCache.Cluster.Bootstrap do
 
   require Logger
 
+  alias SuperCache.Bootstrap.Validation
   alias SuperCache.{Buffer, Config, Partition, Storage}
   alias SuperCache.Cluster.{Manager, NodeMonitor, ThreePhaseCommit}
   alias SuperCache.Cluster.Raft.Applied
@@ -333,31 +334,11 @@ defmodule SuperCache.Cluster.Bootstrap do
   end
 
   defp validate_replication_factor_opt!(opts) do
-    case Keyword.get(opts, :replication_factor) do
-      nil ->
-        :ok
-
-      n when is_integer(n) and n >= 1 ->
-        :ok
-
-      other ->
-        raise ArgumentError,
-              "replication_factor must be a positive integer, got: #{inspect(other)}"
-    end
+    Validation.validate_replication_factor!(opts)
   end
 
   defp validate_num_partition_opt!(opts) do
-    case Keyword.get(opts, :num_partition) do
-      nil ->
-        :ok
-
-      n when is_integer(n) and n > 0 ->
-        :ok
-
-      other ->
-        raise ArgumentError,
-              "num_partition must be a positive integer, got: #{inspect(other)}"
-    end
+    Validation.validate_num_partition!(opts)
   end
 
   # Mirrors the resolve_source/1 guards in NodeMonitor so failures are raised

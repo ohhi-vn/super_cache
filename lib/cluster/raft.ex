@@ -55,14 +55,12 @@ defmodule SuperCache.Cluster.Raft do
 
   # Bounded retry for leader-placement failures only. Ambiguous timeouts are
   # never resubmitted because the command may already be committed. Durable-write
-  # failures (:wal_down, {:not_appended, ...}) and bounded-queue backpressure
-  # (:backpressure) are terminal: the `other` clause below returns them without
-  # retry, since retrying would risk duplicates or hide overload.
-  defp submit_with_retry(_server, _partition_idx, _command, _timeout, _deadline, attempts)
-       when attempts <= 0 do
-    {:error, :no_leader}
-  end
-
+  # failures and bounded-queue backpressure are terminal: the `other` clause
+  # below returns them without retry, since retrying would risk duplicates or
+  # hide overload. The Adapter has already unwrapped raft_ex 0.8 staged
+  # errors (`{:command_append, :backpressure}`, `{:wal_append, :wal_down}`,
+  # `{:command_append, {:not_appended, ...}}`) to these bare causes, so the
+  # classification below matches the same shapes as before 0.8.
   defp submit_with_retry(server, partition_idx, command, timeout, deadline, attempts) do
     if :erlang.monotonic_time(:millisecond) >= deadline or attempts <= 0 do
       {:error, :no_leader}

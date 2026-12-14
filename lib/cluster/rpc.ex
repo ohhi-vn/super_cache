@@ -161,7 +161,31 @@ defmodule SuperCache.Cluster.Rpc do
 
   defp normalize_reason({:exit, _reason} = reason), do: reason
   defp normalize_reason({:throw, _reason} = reason), do: reason
+
+  # `raft_ex` 0.8 staged errors (`{:error, {stage, cause}}`) are normally
+  # unwrapped to the bare cause at the Raft Adapter boundary; unwrap again
+  # here (registered stages only, looped for nested stages) so a staged
+  # tuple can never become a public `%Error{}` reason even if a call site
+  # bypasses the Adapter.
+  defp normalize_reason({:error, {stage, cause}}) when is_atom(stage) do
+    if RaftEx.Error.valid_stage?(stage) do
+      normalize_staged_cause(cause)
+    else
+      {:error, {stage, cause}}
+    end
+  end
+
   defp normalize_reason({:error, _reason} = reason), do: reason
 
   defp normalize_reason(reason), do: reason
+
+  defp normalize_staged_cause({stage, cause}) when is_atom(stage) do
+    if RaftEx.Error.valid_stage?(stage) do
+      normalize_staged_cause(cause)
+    else
+      normalize_reason({stage, cause})
+    end
+  end
+
+  defp normalize_staged_cause(cause), do: normalize_reason(cause)
 end

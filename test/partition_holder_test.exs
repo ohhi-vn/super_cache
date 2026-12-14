@@ -26,6 +26,6 @@ defmodule SuperCache.Partition.HolderTest do
   test "get all partitions" do
     Holder.set(0)
     partitions = Holder.get_all()
-    assert length(partitions) == 1
+    assert Enum.count_until(partitions, 2) == 1
   end
 end

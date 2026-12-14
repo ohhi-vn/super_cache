@@ -131,16 +131,11 @@ defmodule SuperCache.Storage.MatchSpec do
     end
   end
 
+  # Only called on atoms already accepted by capture_atom?/1, i.e. "$n"
+  # with n >= 1, so the parse always succeeds.
   defp capture_index(atom) when is_atom(atom) do
-    case Atom.to_string(atom) do
-      "$" <> rest ->
-        case Integer.parse(rest) do
-          {n, ""} -> n
-          _ -> 0
-        end
-
-      _ ->
-        0
-    end
+    "$" <> rest = Atom.to_string(atom)
+    {n, ""} = Integer.parse(rest)
+    n
   end
 end

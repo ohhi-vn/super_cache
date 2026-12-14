@@ -163,7 +163,7 @@ defmodule SuperCache.ClusterBootstrapLifecycleTest do
       :ok = Bootstrap.start!(@base_opts ++ [cluster: :distributed])
 
       map = Bootstrap.fetch_partition_map(3)
-      assert length(map) == 3
+      assert Enum.count_until(map, 4) == 3
       assert Enum.all?(map, fn {idx, {p, _r}} -> is_integer(idx) and p == node() end)
     end
   end

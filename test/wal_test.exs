@@ -17,6 +17,7 @@ defmodule SuperCache.Cluster.WALTest do
 
   use ExUnit.Case, async: false
 
+  alias SuperCache.Cluster.Metrics
   alias SuperCache.Cluster.WAL
   alias SuperCache.Cluster.WAL.Store
   alias SuperCache.{Config, Partition, Storage}
@@ -665,6 +666,79 @@ defmodule SuperCache.Cluster.WALTest do
       refute :ets.member(SuperCache.Cluster.WAL, 88_001)
       assert :ets.member(SuperCache.Cluster.WAL, 88_002)
       assert :ets.member(SuperCache.Cluster.WAL, {:seq, :counter})
+    end
+  end
+
+  describe "failure paths" do
+    @pt_map {SuperCache.Cluster.Manager, :partition_map}
+
+    defp plant_replicas(replicas) do
+      original = :persistent_term.get(@pt_map, %{})
+
+      :persistent_term.put(@pt_map, %{0 => {node(), replicas}})
+
+      on_exit(fn -> :persistent_term.put(@pt_map, original) end)
+    end
+
+    test "commit rejects with wal_backpressure when the pending bound is reached" do
+      plant_replicas([:wal_dead_replica@host])
+      Application.put_env(:super_cache, :wal, max_pending: 0)
+      on_exit(fn -> Application.delete_env(:super_cache, :wal) end)
+
+      before = Map.get(Metrics.get_all(:wal), :backpressure, 0)
+
+      assert {:error, :wal_backpressure} = WAL.commit(0, [{:put, {:wal_bp, 1}}])
+
+      assert Map.get(Metrics.get_all(:wal), :backpressure, 0) ==
+               before + 1
+    end
+
+    test "commit to unreachable replicas times out waiting for a majority" do
+      plant_replicas(["not_a_node"])
+      Application.put_env(:super_cache, :wal, majority_timeout: 50)
+      on_exit(fn -> Application.delete_env(:super_cache, :wal) end)
+
+      assert {:error, :majority_timeout} = WAL.commit(0, [{:put, {:wal_cast, 1}}])
+    end
+
+    test "replicate_and_ack tolerates a dead primary when casting the ack" do
+      original = :persistent_term.get(@pt_map, %{})
+
+      :persistent_term.put(@pt_map, %{0 => {"not_a_node", []}})
+
+      on_exit(fn -> :persistent_term.put(@pt_map, original) end)
+
+      assert :ok = WAL.replicate_and_ack(999_003, 0, [{:put, {:wal_ack_probe, 1}}])
+      # Second delivery of the same seq exercises the watermark hit path.
+      assert :ok = WAL.replicate_and_ack(999_003, 0, [{:put, {:wal_ack_probe, 1}}])
+    end
+
+    test "init tolerates a malformed recovered entry" do
+      :ets.insert(
+        SuperCache.Cluster.WAL,
+        {999_004, %{seq: 999_004, partition_idx: 0, ops: [{:bogus_op_xyz, nil}]}}
+      )
+
+      on_exit(fn -> :ets.delete(SuperCache.Cluster.WAL, 999_004) end)
+
+      old_pid = Process.whereis(WAL)
+      Process.exit(old_pid, :kill)
+
+      assert wait_until(fn ->
+               case Process.whereis(WAL) do
+                 nil -> false
+                 ^old_pid -> false
+                 _pid -> true
+               end
+             end)
+    end
+
+    defp wait_until(fun, tries \\ 100)
+
+    defp wait_until(_fun, 0), do: false
+
+    defp wait_until(fun, tries) do
+      if fun.(), do: true, else: Process.sleep(25) && wait_until(fun, tries - 1)
     end
   end
 

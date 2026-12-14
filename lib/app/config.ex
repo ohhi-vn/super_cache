@@ -213,7 +213,7 @@ defmodule SuperCache.Config do
     end)
 
     state =
-      Enum.reduce(opts, %{}, fn {k, v}, acc -> Map.put(acc, k, v) end)
+      Map.new(opts)
       |> Map.put_new(:table_prefix, "SuperCache.Storage.Ets")
 
     # Promote initial values to persistent_term.

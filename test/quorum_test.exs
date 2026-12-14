@@ -99,6 +99,66 @@ defmodule SuperCache.Cluster.QuorumTest do
       assert messages == []
     end
 
+    test "the calling node's entry runs inline and can satisfy the quorum alone" do
+      entries = [
+        {node(), fn -> :local end},
+        {:b, fn -> Process.sleep(5_000) && :late end}
+      ]
+
+      {result, messages} = run_isolated(fn -> Quorum.await(entries, 1, 1_000) end)
+
+      assert {:ok, :local, [local]} = result
+      assert local == node()
+      assert messages == []
+    end
+
+    test "a crashing inline local entry is a failed vote, not a caller crash" do
+      entries = [
+        {node(), fn -> raise "boom" end},
+        {:b, fn -> :ok end},
+        {:c, fn -> :ok end}
+      ]
+
+      {result, messages} = run_isolated(fn -> Quorum.await(entries, 2, 1_000) end)
+
+      assert {:ok, :ok, voters} = result
+      assert Enum.sort(voters) == [:b, :c]
+      assert messages == []
+    end
+
+    test "rejects malformed entries before starting tasks" do
+      assert {:error, :invalid_entries, %{}} = Quorum.await(:not_a_list, 1, 1_000)
+      assert {:error, :invalid_entries, %{}} = Quorum.await([{:a, :not_a_fun}], 1, 1_000)
+      assert {:error, :invalid_entries, %{}} = Quorum.await([{"a", fn -> :ok end}], 1, 1_000)
+    end
+
+    test "rejects invalid required counts and timeouts" do
+      entries = [{:a, fn -> :ok end}]
+
+      assert {:error, :invalid_required, %{}} = Quorum.await(entries, 0, 1_000)
+      assert {:error, :invalid_required, %{}} = Quorum.await(entries, -1, 1_000)
+      assert {:error, :invalid_timeout, %{}} = Quorum.await(entries, 1, -1)
+      assert {:error, :invalid_timeout, %{}} = Quorum.await(entries, 1, :infinity)
+    end
+
+    test "a throwing or exiting inline local entry is a failed vote" do
+      entries = [
+        {node(), fn -> throw(:boom) end},
+        {:b, fn -> :ok end}
+      ]
+
+      {result, _messages} = run_isolated(fn -> Quorum.await(entries, 1, 1_000) end)
+      assert {:ok, :ok, [:b]} = result
+
+      entries = [
+        {node(), fn -> exit(:boom) end},
+        {:b, fn -> :ok end}
+      ]
+
+      {result, _messages} = run_isolated(fn -> Quorum.await(entries, 1, 1_000) end)
+      assert {:ok, :ok, [:b]} = result
+    end
+
     test "returns quorum_not_reached for an empty entry list" do
       {result, messages} = run_isolated(fn -> Quorum.await([], 1, 1_000) end)
 

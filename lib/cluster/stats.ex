@@ -455,7 +455,7 @@ defmodule SuperCache.Cluster.Stats do
   end
 
   defp raft_engine_counters do
-    case SuperCache.Cluster.Raft.Adapter.cluster_metrics() do
+    case Raft.Adapter.cluster_metrics() do
       map when is_map(map) -> map
       _ -> %{}
     end

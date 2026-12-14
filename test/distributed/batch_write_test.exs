@@ -72,7 +72,7 @@ defmodule SuperCache.Distributed.BatchWriteTest do
       Enum.each([1, 500, 1000], fn i ->
         key = String.to_atom("batch_multi_#{i}")
         result = SuperCache.get!({key, nil})
-        assert length(result) == 1
+        assert Enum.count_until(result, 2) == 1
         {^key, idx, val} = hd(result)
         assert idx == i
         assert val == "value_" <> Integer.to_string(i)

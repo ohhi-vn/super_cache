@@ -48,7 +48,7 @@ defmodule SuperCache.Cluster.RaftClusterTest do
     true = Node.connect(node2)
     true = :erpc.call(node1, Node, :connect, [node2], 5_000)
 
-    assert wait_until(fn -> length(Manager.live_nodes()) == 3 end, 30_000),
+    assert wait_until(fn -> Enum.count_until(Manager.live_nodes(), 4) == 3 end, 30_000),
            "local manager did not see 3 nodes"
 
     NodeMonitor.reconfigure(nodes: [node1, node2])
@@ -59,7 +59,7 @@ defmodule SuperCache.Cluster.RaftClusterTest do
              fn ->
                Enum.all?([node(), node1, node2], fn n ->
                  try do
-                   length(:erpc.call(n, Manager, :live_nodes, [], 3_000)) == 3
+                   Enum.count_until(:erpc.call(n, Manager, :live_nodes, [], 3_000), 4) == 3
                  catch
                    _, _ -> false
                  end
@@ -97,7 +97,7 @@ defmodule SuperCache.Cluster.RaftClusterTest do
              fn ->
                Enum.all?([node(), n1, n2], fn n ->
                  try do
-                   length(:erpc.call(n, Manager, :live_nodes, [], 3_000)) == 3
+                   Enum.count_until(:erpc.call(n, Manager, :live_nodes, [], 3_000), 4) == 3
                  catch
                    _, _ -> false
                  end
@@ -207,6 +207,97 @@ defmodule SuperCache.Cluster.RaftClusterTest do
     # Recovery: the peer's server can be restarted with its persisted log.
     assert :ok = :erpc.call(n1, RaftEx, :start_server, start_args, 10_000)
     assert wait_until(fn -> SuperCache.put({:raft_p0_2, 1}) == true end, 10_000)
+  end
+
+  test "leader loss during writes preserves every successful write" do
+    cluster = Group.cluster_name(0)
+
+    assert wait_until(fn -> match?({:ok, _}, RaftEx.find_leader(cluster)) end, 15_000)
+    {:ok, leader} = RaftEx.find_leader(cluster)
+    leader_node = elem(leader, 1)
+
+    keys =
+      Map.new(1..12, fn i ->
+        key =
+          Enum.find_value(0..100, fn n ->
+            candidate = :"raft_kw_#{i}_#{n}"
+            if SuperCache.Partition.get_partition_order(candidate) == 0, do: candidate
+          end)
+
+        {i, key}
+      end)
+
+    {:ok, successes} = Agent.start_link(fn -> [] end)
+
+    writer =
+      Task.async(fn ->
+        Enum.each(1..12, fn i ->
+          case SuperCache.put({keys[i], i}) do
+            true -> Agent.update(successes, &[i | &1])
+            _ -> :ok
+          end
+        end)
+      end)
+
+    assert wait_until(fn -> Enum.count_until(Agent.get(successes, & &1), 3) == 3 end, 15_000),
+           "writer made no progress before leader loss"
+
+    # Stop the leader's server mid-stream (no membership change): writes
+    # that already succeeded are committed and must survive the restart.
+    assert :ok =
+             :erpc.call(leader_node, RaftEx, :stop_server, [:super_cache_raft, leader], 10_000)
+
+    on_exit(fn ->
+      try do
+        :erpc.call(
+          leader_node,
+          RaftEx,
+          :start_server,
+          [
+            :super_cache_raft,
+            cluster,
+            leader,
+            Group.machine(0),
+            Group.member_ids(0)
+          ],
+          10_000
+        )
+      catch
+        _, _ -> :ok
+      end
+    end)
+
+    Task.await(writer, 90_000)
+    done = Agent.get(successes, & &1)
+    assert done != []
+
+    assert :ok =
+             :erpc.call(
+               leader_node,
+               RaftEx,
+               :start_server,
+               [
+                 :super_cache_raft,
+                 cluster,
+                 leader,
+                 Group.machine(0),
+                 Group.member_ids(0)
+               ],
+               10_000
+             )
+
+    probe_key =
+      Enum.find_value(0..100, fn n ->
+        candidate = :"raft_kw_probe_#{n}"
+        if SuperCache.Partition.get_partition_order(candidate) == 0, do: candidate
+      end)
+
+    assert wait_until(fn -> SuperCache.put({probe_key, 999}) == true end, 15_000)
+
+    for i <- done do
+      assert wait_until(fn -> read_on(node(), keys[i]) == i end, 15_000),
+             "successful raft write #{i} lost after leader loss"
+    end
   end
 
   test "membership changes are reconciled with the partition map", %{node1: n1, node2: n2} do

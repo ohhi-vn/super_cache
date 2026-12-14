@@ -180,6 +180,26 @@ defmodule SuperCache.QueueTest do
     assert :recovered == Queue.out("stale_queue")
   end
 
+  test "a live holder's old lock is not reclaimed by age" do
+    partition = SuperCache.Partition.get_partition("live_old_lock_queue")
+    key = {:queue, :updating, "live_old_lock_queue"}
+    holder = spawn(fn -> Process.sleep(30_000) end)
+
+    on_exit(fn ->
+      if Process.alive?(holder), do: Process.exit(holder, :kill)
+    end)
+
+    SuperCache.Storage.put(
+      {key, {holder, System.monotonic_time(:millisecond) - 60_000}},
+      partition
+    )
+
+    # The holder is alive, so its lock must not be stolen despite the old
+    # timestamp; the add exhausts its bounded spin budget instead.
+    assert false == Queue.add("live_old_lock_queue", 1)
+    assert [{_, {^holder, _}}] = SuperCache.Storage.get(key, partition)
+  end
+
   test "a live lock blocks mutations within the bounded retry budget" do
     partition = SuperCache.Partition.get_partition("locked_queue")
     key = {:queue, :updating, "locked_queue"}

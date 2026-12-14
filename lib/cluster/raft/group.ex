@@ -90,9 +90,11 @@ defmodule SuperCache.Cluster.Raft.Group do
         await_local_server(partition_idx)
       end
 
-    # `start_or_restart_cluster` can report :cluster_not_formed when a restart
-    # already brought the local server up. Registration is the source of
-    # truth for whether this node can serve the group.
+    # `start_or_restart_cluster` can report :cluster_not_formed (staged as
+    # `{:startup, :cluster_not_formed}` by raft_ex 0.8, unwrapped at the
+    # Adapter) when a restart already brought the local server up.
+    # Registration is the source of truth for whether this node can serve
+    # the group.
     case await_local_server(partition_idx, 2_000) do
       :ok ->
         case result do

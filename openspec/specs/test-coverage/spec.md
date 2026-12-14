@@ -19,10 +19,10 @@ per-module line coverage, measured from the `mix test --cover` report:
 | `SuperCache.Cluster.WAL.Store` | 100% |
 | `SuperCache.Cluster.Error` | 100% |
 | `SuperCache.Cluster.Rpc` | 100% |
-| `SuperCache.Storage.MatchSpec` | 91% |
+| `SuperCache.Storage.MatchSpec` | 100% |
 | `SuperCache.Internal.Stream` | 88% |
-| `SuperCache.Buffer` | 87% |
-| `SuperCache.Cluster.Replicator` | 89% |
+| `SuperCache.Buffer` | 90% |
+| `SuperCache.Cluster.Replicator` | 90% |
 | `SuperCache.Cluster.HealthMonitor` | 87% |
 
 #### Scenario: Coverage report meets every threshold

@@ -24,7 +24,11 @@ defmodule SuperCache.ClusterLocalTest do
     WAL
   }
 
+  alias SuperCache.Cluster.Raft.Group
+  alias SuperCache.Cluster.Raft.System, as: RaftSystem
+  alias SuperCache.Cluster.Raft.Topology
   alias SuperCache.{Partition, Storage}
+  alias SuperCache.Test.RaftAdapterFake
   @pt_partition_map {Manager, :partition_map}
 
   # ── Shared setup ─────────────────────────────────────────────────────────────
@@ -132,6 +136,66 @@ defmodule SuperCache.ClusterLocalTest do
                :donor_primary@host
 
       refute Manager.donor_for(:dead_primary@host, [:dead_replica@host], target, live)
+    end
+
+    test "manager restart in raft mode refreshes the topology status" do
+      ensure_local_cache!()
+      previous_mode = SuperCache.Config.get_config(:replication_mode, :async)
+      SuperCache.Config.set_config(:replication_mode, :raft)
+      :persistent_term.erase({Topology, :status})
+
+      on_exit(fn ->
+        SuperCache.Config.set_config(:replication_mode, previous_mode)
+        :persistent_term.erase({Topology, :status})
+      end)
+
+      pid = Process.whereis(Manager)
+      Process.exit(pid, :kill)
+
+      assert wait_until(fn ->
+               pid != Process.whereis(Manager) and
+                 Topology.status() != nil
+             end)
+
+      assert Topology.status().status == :underprovisioned
+    end
+
+    test "planned primary move transfers leadership before stopping the stale group" do
+      ensure_local_cache!()
+      fake = :aaa_planned@host
+      previous_mode = SuperCache.Config.get_config(:replication_mode, :async)
+      previous_state = :sys.get_state(Manager)
+      started_key = {RaftSystem, :started}
+      previous_started = :persistent_term.get(started_key, false)
+
+      on_exit(fn ->
+        :sys.replace_state(Manager, fn _state -> previous_state end)
+        SuperCache.Config.set_config(:replication_mode, previous_mode)
+        :persistent_term.put(started_key, previous_started)
+      end)
+
+      SuperCache.Config.set_config(:replication_mode, :raft)
+      :persistent_term.put(started_key, true)
+      :persistent_term.put({Group, :groups}, [0])
+      plant_map(%{0 => {node(), []}})
+
+      :sys.replace_state(Manager, fn state ->
+        %{state | nodes: Enum.uniq([fake | state.nodes])}
+      end)
+
+      with_raft_fake(
+        fn ->
+          Manager.node_up(node())
+
+          assert wait_until(fn -> 0 not in Group.tracked() end)
+
+          assert Enum.any?(
+                   RaftAdapterFake.trace(),
+                   &match?({:find_leader, _}, &1)
+                 )
+        end,
+        find_leader: [{:ok, {Group.name(0), fake}}]
+      )
     end
   end
 
@@ -561,7 +625,7 @@ defmodule SuperCache.ClusterLocalTest do
       Storage.delete_all(partition)
 
       :ok = Replicator.apply_op_batch(0, :put, [{:rb1, 1}, {:rb2, 2}])
-      assert 2 == length(Storage.get_by_match_object({:_, :_}, partition))
+      assert Enum.count_until(Storage.get_by_match_object({:_, :_}, partition), 3) == 2
 
       assert_raise ArgumentError, fn -> Replicator.apply_op_batch(0, :nope, [1]) end
       assert_raise ArgumentError, fn -> Replicator.apply_op_batch(99_999, :put, [{:x, 1}]) end
@@ -685,6 +749,59 @@ defmodule SuperCache.ClusterLocalTest do
       assert DistributedHelpers.has_partition?(0) == true
       assert DistributedHelpers.has_partition?(1) == false
     end
+
+    test "apply_write in raft mode surfaces submit failures as distributed errors" do
+      ensure_local_cache!()
+      partition = Partition.get_partition_by_idx(0)
+
+      with_mode(:raft, fn ->
+        with_raft_fake(fn ->
+          assert {:error, %SuperCache.Cluster.Error{}} =
+                   DistributedHelpers.apply_write(0, partition, [{:put, {:dhk, 1}}])
+        end)
+      end)
+    end
+
+    test "apply_write in raft mode transforms increments for the state machine" do
+      ensure_local_cache!()
+      partition = Partition.get_partition_by_idx(0)
+
+      with_mode(:raft, fn ->
+        with_raft_fake(
+          fn ->
+            assert :ok =
+                     DistributedHelpers.apply_write(0, partition, [
+                       {:increment, :dhk_inc, 10, 2}
+                     ])
+
+            assert Enum.any?(
+                     RaftAdapterFake.trace(),
+                     &match?(
+                       {:process_command, [_, {:batch, [{:increment, {:dhk_inc, 10, 2}}]}, _]},
+                       &1
+                     )
+                   )
+          end,
+          process_command: [{:ok, :ok, :leader}]
+        )
+      end)
+    end
+
+    test "apply_write in async mode applies increments locally and replicates the new value" do
+      ensure_local_cache!()
+      partition = Partition.get_partition_by_idx(0)
+      plant_map(%{0 => {node(), []}})
+
+      with_mode(:async, fn ->
+        assert :ok =
+                 DistributedHelpers.apply_write(0, partition, [
+                   {:increment, :dhk_counter, 0, 5},
+                   {:increment, :dhk_counter, 0, 3}
+                 ])
+      end)
+
+      assert [{:dhk_counter, 8}] == Storage.get(:dhk_counter, partition)
+    end
   end
 
   # ── Router write failure propagation ─────────────────────────────────────────
@@ -773,6 +890,144 @@ defmodule SuperCache.ClusterLocalTest do
       assert_raise SuperCache.Cluster.Error, fn ->
         Router.route_get!({key, nil}, read_mode: :quorum)
       end
+    end
+
+    test "quorum read falls back to the local copy when the primary result is missing" do
+      key = :"router_q_local_fallback_#{System.unique_integer([:positive])}"
+      order = Partition.get_partition_order(key)
+
+      plant_map(%{
+        order => {:router_q_fb_primary@host, [:router_q_fb_dead@host, node()]}
+      })
+
+      Storage.put({key, :local_value}, Partition.get_partition_by_idx(order))
+
+      assert [{^key, :local_value}] =
+               Router.route_get!({key, nil}, read_mode: :quorum)
+    end
+
+    test "strong put, batch, delete, delete_all, and delete_match surface WAL backpressure" do
+      key = :"router_strong_bp_#{System.unique_integer([:positive])}"
+      order = Partition.get_partition_order(key)
+      plant_map(%{order => {node(), [:router_strong_dead@host]}})
+
+      with_mode(:strong, fn ->
+        with_wal_backpressure(fn ->
+          assert_raise SuperCache.Cluster.Error, fn -> Router.route_put!({key, 1}) end
+          assert_raise SuperCache.Cluster.Error, fn -> Router.route_put_batch!([{key, 2}]) end
+          assert_raise SuperCache.Cluster.Error, fn -> Router.route_delete!({key, 1}) end
+          assert_raise SuperCache.Cluster.Error, fn -> Router.route_delete_all() end
+
+          assert_raise SuperCache.Cluster.Error, fn ->
+            Router.route_delete_match!(:_, {key, :_})
+          end
+        end)
+      end)
+    end
+
+    test "sync batch, delete, delete_all, and delete_match surface quorum failures" do
+      key = :"router_sync_err_#{System.unique_integer([:positive])}"
+      order = Partition.get_partition_order(key)
+      plant_map(%{order => {node(), [:router_sync_dead@host, :router_sync_dead2@host]}})
+
+      with_mode(:sync, fn ->
+        assert_raise SuperCache.Cluster.Error, fn -> Router.route_put_batch!([{key, 2}]) end
+        assert_raise SuperCache.Cluster.Error, fn -> Router.route_delete!({key, 1}) end
+        assert_raise SuperCache.Cluster.Error, fn -> Router.route_delete_all() end
+
+        assert_raise SuperCache.Cluster.Error, fn ->
+          Router.route_delete_match!(:_, {key, :_})
+        end
+      end)
+    end
+
+    test "async batch replication failure is swallowed as :ok" do
+      key = :"router_async_bp_#{System.unique_integer([:positive])}"
+      order = Partition.get_partition_order(key)
+      plant_map(%{order => {node(), [:router_async_dead@host]}})
+
+      with_mode(:async, fn ->
+        assert :ok = Router.route_put_batch!([{key, 2}])
+      end)
+    end
+
+    test "raft put, batch, and deletes surface submit failures" do
+      key = :"router_raft_err_#{System.unique_integer([:positive])}"
+      order = Partition.get_partition_order(key)
+      plant_map(%{order => {node(), []}})
+
+      with_mode(:raft, fn ->
+        with_raft_fake(fn ->
+          assert_raise SuperCache.Cluster.Error, fn -> Router.route_put!({key, 1}) end
+          assert_raise SuperCache.Cluster.Error, fn -> Router.route_put_batch!([{key, 2}]) end
+          assert_raise SuperCache.Cluster.Error, fn -> Router.route_delete!({key, 1}) end
+          assert_raise SuperCache.Cluster.Error, fn -> Router.route_delete_all() end
+
+          assert_raise SuperCache.Cluster.Error, fn ->
+            Router.route_delete_match!(:_, {key, :_})
+          end
+        end)
+      end)
+    end
+
+    test "forwarded raft write to a dead primary raises with the raft erpc budget" do
+      key = :"router_raft_fwd_#{System.unique_integer([:positive])}"
+      order = Partition.get_partition_order(key)
+      plant_map(%{order => {:router_raft_fwd_dead@host, []}})
+
+      with_mode(:raft, fn ->
+        assert_raise SuperCache.Cluster.Error, fn -> Router.route_put!({key, 1}) end
+      end)
+    end
+  end
+
+  defp with_mode(mode, fun) do
+    original = SuperCache.Config.get_config(:replication_mode)
+
+    try do
+      SuperCache.Config.set_config(:replication_mode, mode)
+      fun.()
+    after
+      if original, do: SuperCache.Config.set_config(:replication_mode, original)
+    end
+  end
+
+  defp wait_until(fun, tries \\ 100)
+
+  defp wait_until(_fun, 0), do: false
+
+  defp wait_until(fun, tries) do
+    if fun.(), do: true, else: Process.sleep(25) && wait_until(fun, tries - 1)
+  end
+
+  defp with_raft_fake(
+         fun,
+         responses \\ [process_command: [{:error, {:command_append, :no_leader}}]]
+       ) do
+    previous = Application.get_env(:super_cache, :raft_adapter)
+    Application.put_env(:super_cache, :raft_adapter, RaftAdapterFake)
+
+    :ok = RaftAdapterFake.install(responses)
+
+    try do
+      fun.()
+    after
+      RaftAdapterFake.uninstall()
+
+      case previous do
+        nil -> Application.delete_env(:super_cache, :raft_adapter)
+        value -> Application.put_env(:super_cache, :raft_adapter, value)
+      end
+    end
+  end
+
+  defp with_wal_backpressure(fun) do
+    Application.put_env(:super_cache, :wal, max_pending: 0)
+
+    try do
+      fun.()
+    after
+      Application.delete_env(:super_cache, :wal)
     end
   end
 

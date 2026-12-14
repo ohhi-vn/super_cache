@@ -5,7 +5,37 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.11.0]
+
+### Changed
+
+- Dependency `raft_ex` bumped from `~> 0.7` to `~> 0.8.0`. `raft_ex` 0.8 wraps
+  engine failures in staged `{:error, {stage, cause}}` tuples; SuperCache
+  unwraps them at the Raft Adapter boundary, so public
+  `SuperCache.Cluster.Error` reasons (`:backpressure`, `:wal_down`,
+  `:no_leader`, …) and retry/reconciliation behavior are unchanged. Cluster
+  formation paths were audited against 0.8's deadline-based formation waits.
+- Raft reformation hardened against election livelock: forced reformations
+  are cooldown-limited per group, an election is triggered on the seed
+  member after reformation (restarted empty-log servers do not arm an
+  election timeout), and demote/remove retry the transient
+  `:cluster_change_not_permitted` engine signal. `mix test.cluster` now
+  passes 157/157, including the previously failing leader-election and
+  membership-reconciliation scenarios.
+- `SuperCache.Cluster.Raft.Topology.status/0` is now mode-aware: a stale
+  `:underprovisioned` status from an earlier Raft run no longer degrades
+  local health after switching to a non-Raft mode.
+- Queue/Stack soft locks are reclaimed only when the holder process is
+  dead. Age-based reclamation could steal the lock from a live holder
+  descheduled under load, admitting concurrent writers and losing
+  updates.
+- `SuperCache.Cluster.Quorum.await/4` runs the calling node's entry
+  inline instead of spawning a task (local await overhead ~7µs → ~1µs);
+  distributed quorum reads show no regression, with async/raft at the
+  better end of the baseline band. See
+  `benchmarks/results/perf-fault-after-2026-12-14.md`.
+- New fault-injection cluster tests: kill-mid-write in async/sync/strong
+  modes, sync partition/heal, and leader loss during Raft writes.
 
 ## [1.10.0]
 

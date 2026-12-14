@@ -38,10 +38,10 @@ defmodule SuperCache.Queue do
 
   alias SuperCache.Cluster.DistributedHelpers
   alias SuperCache.{Config, Partition, Storage}
+  alias SuperCache.Internal.SoftLock
 
   @max_count_retries 50
   @max_spin_retries 100
-  @lock_stale_ms 2_000
 
   ## ── Public API ──────────────────────────────────────────────────────────────
 
@@ -450,17 +450,15 @@ defmodule SuperCache.Queue do
   end
 
   defp dist_do_drain(partition, queue_name, retries) do
-    case acquire_lock(partition, queue_name) do
-      :ok ->
-        try do
-          drain_locked(partition, queue_name)
-        after
-          release_lock(partition, queue_name)
-        end
+    lock_key = {:queue, :updating, queue_name}
 
+    case SoftLock.with_lock(partition, lock_key, fn -> drain_locked(partition, queue_name) end) do
       :contended ->
         Process.sleep(1)
         dist_do_drain(partition, queue_name, retries + 1)
+
+      result ->
+        result
     end
   end
 
@@ -572,62 +570,11 @@ defmodule SuperCache.Queue do
   end
 
   defp acquire_lock(partition, queue_name) do
-    now = System.monotonic_time(:millisecond)
-    lock_key = {:queue, :updating, queue_name}
-    lock_value = {self(), now}
-
-    if Storage.insert_new({lock_key, lock_value}, partition) do
-      :ok
-    else
-      reclaim_lock(partition, lock_key, lock_value, now)
-    end
-  end
-
-  defp reclaim_lock(partition, lock_key, lock_value, now) do
-    case Storage.get(lock_key, partition) do
-      [{_, {holder_pid, locked_at}}] ->
-        if stale_lock?(holder_pid, locked_at, now) do
-          replace_lock(partition, lock_key, lock_value)
-        else
-          :contended
-        end
-
-      [_] ->
-        :contended
-
-      [] ->
-        :contended
-    end
-  end
-
-  # A lock we hold ourselves is never stale: a slow caller must not have its
-  # own critical section reclaimed underneath it.
-  defp stale_lock?(holder_pid, _locked_at, _now) when holder_pid == self(), do: false
-
-  defp stale_lock?(holder_pid, locked_at, now) do
-    not Process.alive?(holder_pid) or now - locked_at > @lock_stale_ms
-  end
-
-  defp replace_lock(partition, lock_key, lock_value) do
-    Storage.delete(lock_key, partition)
-
-    if Storage.insert_new({lock_key, lock_value}, partition) do
-      :ok
-    else
-      :contended
-    end
+    SoftLock.acquire(partition, {:queue, :updating, queue_name})
   end
 
   defp release_lock(partition, queue_name) do
-    lock_key = {:queue, :updating, queue_name}
-
-    case Storage.get(lock_key, partition) do
-      [{_, {pid, _}}] when pid == self() ->
-        Storage.delete(lock_key, partition)
-
-      _ ->
-        :ok
-    end
+    SoftLock.release(partition, {:queue, :updating, queue_name})
   end
 
   defp reset_queue(partition, name) do

@@ -238,7 +238,7 @@ defmodule SuperCache.ClusterTest do
     assert wait_until(
              fn ->
                try do
-                 length(Manager.live_nodes()) == 3
+                 Enum.count_until(Manager.live_nodes(), 4) == 3
                catch
                  _, _ -> false
                end
@@ -1172,11 +1172,12 @@ defmodule SuperCache.ClusterTest do
     peer =
       [node1, node2]
       |> Enum.find(fn candidate ->
-        length(
+        Enum.count_until(
           Enum.filter(0..(num - 1), fn idx ->
             elem(Manager.get_replicas(idx), 0) == candidate
-          end)
-        ) >= 2
+          end),
+          2
+        ) == 2
       end)
 
     assert peer, "expected a peer to own at least two primary partitions"

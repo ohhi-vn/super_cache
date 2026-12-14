@@ -288,7 +288,9 @@ supported tuning path.
 - A write never reports success before its Raft entry is committed and applied.
 - Failures (lost leadership, quorum timeout, unreachable peer, durable-write
   failure, pending-queue backpressure) are normalized
-  to `SuperCache.Cluster.Error`.
+  to `SuperCache.Cluster.Error`. The `raft_ex` 0.8 staged error tuples are
+  unwrapped at the Raft boundary, so documented reasons (`:backpressure`,
+  `:wal_down`, `:no_leader`, …) are unchanged.
 - Read modes are unchanged. `:raft` does **not** make a local read linearizable;
   use `:primary` or `:quorum` reads when you need stronger read semantics.
 - `raft_ex` is experimental (pre-1.0, unstable APIs) and dual-licensed

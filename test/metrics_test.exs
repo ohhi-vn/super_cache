@@ -63,7 +63,7 @@ defmodule SuperCache.MetricsTest do
 
     samples = Metrics.get_latency_samples({@ns, :capped})
 
-    assert length(samples) == 256
+    assert Enum.count_until(samples, 257) == 256
     assert hd(samples) == 300
     refute 1 in samples
   end
@@ -84,7 +84,7 @@ defmodule SuperCache.MetricsTest do
 
     samples = Metrics.get_latency_samples({@ns, :concurrent})
 
-    assert length(samples) == 256
+    assert Enum.count_until(samples, 257) == 256
     assert Enum.all?(samples, &is_integer/1)
     assert length(Enum.uniq(samples)) == length(samples)
   end

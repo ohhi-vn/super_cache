@@ -90,6 +90,27 @@ defmodule SuperCache.Cluster.Raft.ConfigTest do
     assert_raise ArgumentError, ~r/wal_sync_method/, fn -> Config.validate!() end
   end
 
+  test "defaults/0 returns the compiled defaults" do
+    assert Config.defaults()[:command_timeout_ms] == 2_000
+    assert Config.defaults()[:wal_sync_method] == :datasync
+    assert Config.defaults()[:max_pending_commands] == 1_024
+  end
+
+  test "rejects a non-positive WAL max size" do
+    Application.put_env(:super_cache, :raft, wal_max_size_bytes: 0)
+    assert_raise ArgumentError, ~r/wal_max_size_bytes/, fn -> Config.validate!() end
+  end
+
+  test "rejects a negative command batch linger" do
+    Application.put_env(:super_cache, :raft, command_batch_linger_ms: -1)
+    assert_raise ArgumentError, ~r/command_batch_linger_ms/, fn -> Config.validate!() end
+  end
+
+  test "rejects a non-boolean segment flag" do
+    Application.put_env(:super_cache, :raft, segment_storage: :yes)
+    assert_raise ArgumentError, ~r/segment_storage/, fn -> Config.validate!() end
+  end
+
   test "rejects a non-binary data dir" do
     Application.put_env(:super_cache, :raft, data_dir: 123)
     assert_raise ArgumentError, ~r/data_dir/, fn -> Config.validate!() end
